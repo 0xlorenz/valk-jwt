@@ -1,10 +1,9 @@
-
 # valk-jwt
 
 JSON Web Tokens for [Valk](https://valk-lang.dev): signing, and verifying that refuses everything
 it should. Purely written in Valk, with no os-package dependencies.
 
-Requires Valk 0.9.1 or newer.
+Requires Valk 0.10.0 or newer.
 
 ## Install
 
@@ -37,71 +36,114 @@ println(session.role)
 ```
 
 `jwt.encode` and `jwt.decode` do the same with a `json.Value` and a `Claims`, for claims that are
-not a fixed shape.
+not a fixed shape. For custom headers (`typ`, `cty`, custom JOSE parameters), `nbf`, `jti`, or
+fallible error handling without panics, use `jwt.encode_with` / `jwt.encode_of_with` with
+`EncodeOptions` and `jwt.sign_with` / `jwt.sign_of_with` with `SignOptions`.
 
 ## What it checks
 
-`decode` refuses a token unless all of this holds, and says which one failed:
+`decode` and `verify` refuse a token unless all of this holds, and say which check failed:
 
 | variant | meaning |
 | --- | --- |
-| `signature` | the signature does not belong to this token and this secret |
-| `algorithm` | the token was signed with another algorithm than the one expected |
-| `expired` | `exp` has passed |
-| `not_yet_valid` | `nbf` is still in the future |
-| `claim` | the audience, the issuer or a required `exp` is not what the caller asked for, or `exp`, `nbf` or `iat` is not a number |
-| `syntax` | not three parts, not base64url without padding, not JSON objects, or a `crit` header |
-| `key` | the secret is empty, or no key or secret fits the token |
-| `fetch` | a JWKS endpoint could not be reached or answered with a non-2xx status |
+| `signature` | the signature does not belong to this token and this secret/key |
+| `algorithm` | the token was signed with another algorithm than the one(s) expected |
+| `expired` | `exp` has passed, or `iat` exceeds `max_age_seconds` |
+| `not_yet_valid` | `nbf` (or `iat` when `max_age_seconds` is set) lies in the future |
+| `claim` | a required claim (`exp`, `nbf`, `iat`, `aud`, `iss`, `sub`, `typ`) is missing, mismatched, or has an invalid RFC 7519 type |
+| `syntax` | oversized token, not three parts, invalid unpadded base64url, non-object or overly complex JSON, or an unsupported `crit` header |
+| `key` | empty secret, missing `kid`, unknown key id, or a key that does not fit the algorithm (including RSA keys smaller than 2048 bits) |
+| `fetch` | a JWKS endpoint could not be reached, returned a non-2xx status, or exceeded `max_response_bytes` |
 
 **The algorithm is taken from the caller, not from the token.** A token that says
 `{"alg":"none"}`, or that was re-signed with a weaker algorithm, is refused with `algorithm`
 rather than believed. Signatures are compared in constant time.
 
+Built-in safety defaults protect untrusted inputs:
+- Compact tokens are capped at 16 KiB (`Options.max_token_bytes`, `0` disables).
+- JWT header and payload JSON parsing enforces depth 32 and 1,024 entries.
+- RSA keys must be at least 2048 bits per RFC 7518 (`Options.allow_weak_rsa_keys` overrides).
+- JWKS responses default to a 1 MiB limit (`JwksOptions.max_response_bytes`), and `KeySet.from_jwks`
+  filters out keys whose `use` is not `"sig"` or whose `key_ops` does not include `"verify"`.
+
 ## Options
 
 ```rust
 jwt.decode(token, secret, .{
-    algorithm: jwt.Algorithm.hs512   // the algorithm the token must use
-    leeway_seconds: 30               // clock difference to forgive on exp and nbf
-    audience: "the-api"              // aud must be this, or a list holding it
-    issuer: "the-login-service"      // iss must be this
-    require_expiry: true             // refuse a token that never expires
+    algorithm: jwt.Algorithm.hs512      // expected algorithm (or use `algorithms` allowlist)
+    leeway_seconds: 30                  // clock skew leeway for exp, nbf, and max_age_seconds
+    audience: "the-api"                 // aud must match this (or use `audiences` list)
+    issuer: "the-login-service"         // iss must match this (or use `issuers` list)
+    subject: "user-1"                   // sub must match this
+    required_type: "at+jwt"             // header typ check (ASCII case-insensitive)
+    require_expiry: true                // refuse tokens without exp
+    require_issued_at: true             // refuse tokens without iat
+    require_not_before: false           // refuse tokens without nbf
+    max_age_seconds: 900                // reject tokens whose iat is older than 15m or in the future
+    now_seconds: null                   // injectable clock for deterministic tests/replay
+    max_token_bytes: 16_384             // DoS cap on compact token bytes (0 disables)
 }) ! panic("%{E.message}")
 ```
 
-## Claims
+For safe algorithm migration (e.g., rolling from `RS256` to `ES256` without ever mixing HMAC and
+asymmetric algorithms), pass `algorithms: Array[jwt.Algorithm]{ jwt.Algorithm.rs256, jwt.Algorithm.es256 }`.
+
+## Claims & Header
 
 ```rust
-claims.subject      // sub
-claims.issuer       // iss
-claims.audience     // aud; the first one when aud is a list
-claims.audiences    // every aud value
-claims.id           // jti
-claims.expires_at   // exp, in seconds since the epoch
-claims.not_before   // nbf
-claims.issued_at    // iat
+claims.subject          // sub
+claims.issuer           // iss
+claims.audience         // aud; the first one when aud is a list
+claims.audiences        // every aud value
+claims.id               // jti
+claims.expires_at       // exp, in seconds since the epoch
+claims.not_before       // nbf
+claims.issued_at        // iat
+claims.header           // decoded JOSE Header (alg, typ, kid, cty, data)
 claims.string("role")   // a claim of your own; also int, bool, get and has
 claims.data             // the whole object as a json.Value
 claims.to_type[T]() !>  // read into a class of your own
 ```
 
-`jwt.decode_unverified(token)` reads a token without checking anything, for looking at one you
-already refused or for reading `iss` before you know which secret it needs. Nothing it returns
-may be trusted.
+`jwt.decode_header(token)` inspects the JOSE header (`alg`, `typ`, `kid`, `cty`, custom fields)
+without verifying the signature, useful for key or tenant routing. `jwt.decode_unverified(token)`
+reads claims without verifying the signature. Nothing returned by either function may be trusted
+until verified.
 
-## Algorithms
+## High-Performance Safe APIs
+
+Alongside the simple `encode`/`decode`/`sign`/`verify` helpers, `valk-jwt` provides safe
+low-allocation APIs for hot paths:
+
+- **Reusable HMAC signer & verifier**: `HmacSigner` and `HmacVerifier` precompute the HMAC key
+  schedule once (via `crypto.Hmac.new` + `reset()`) and reuse internal scratch buffers across calls:
+  ```rust
+  let signer = jwt.HmacSigner.new(secret, jwt.Algorithm.hs256, "2026-09") ! panic("%{E.message}")
+  let verifier = jwt.HmacVerifier.new(secret, .{ algorithm: jwt.Algorithm.hs256 }) ! panic("%{E.message}")
+
+  let token = signer.encode_of(Session { sub: "user-1", role: "admin" }, 3600) ! panic("%{E.message}")
+  let session = verifier.decode_to[Session](token) ! panic("%{E.message}")
+  ```
+- **Zero-copy token views & byte-slice inputs**: `TokenView.parse(bytes)`, `decode_bytes`,
+  `decode_bytes_to[T]`, `verify_bytes`, `verify_bytes_to[T]`, `decode_header_bytes`,
+  `decode_unverified_bytes`, `decode_bytes_with_secrets`, and `verify_bytes_with_keys`.
+- **Buffer-writing & streaming**: `encode_in`, `encode_into`, `encode_of_into`, `sign_into`,
+  `sign_of_into`, plus single-pass base64url helpers `base64url_encoded_size`,
+  `base64url_decoded_size`, `base64url_encode_in`, `base64url_decode_in`,
+  `base64url_encode_into`, and `base64url_decode_into`.
+
+## Algorithms & Key Rotation
 
 `HS256`, `HS384` and `HS512`: the secret that signs is the secret that verifies, which suits a
-program that signs its own sessions. These go through `encode` and `decode`.
+program that signs its own sessions. These go through `encode` / `encode_with` and `decode` (or
+`HmacSigner` / `HmacVerifier`).
 
 Keep the secret out of the source and out of the repository: read it from the environment or
 from a file the program is given. A secret shorter than the hash it feeds (32 bytes for HS256)
 weakens the signature.
 
-To change the secret without refusing every token it signed, give each secret an id. `encode`
-writes it into the token as `kid`, and `decode_with_secrets` checks a token with the secret its
-`kid` names. Keep an old secret in the set until its tokens have expired:
+To rotate secrets without refusing active tokens, give each secret an id with `SecretSet` (`add`,
+`get`, `has`, `remove`, `clear`, `length`, `key_ids`):
 
 ```rust
 let secrets = jwt.SecretSet {}
@@ -110,11 +152,11 @@ secrets.add("2026-06", old_secret)
 
 let token = jwt.encode(claims, new_secret, jwt.Algorithm.hs256, 3600, "2026-09")
 let checked = jwt.decode_with_secrets(token, secrets) ! panic("%{E.message}")
+secrets.remove("2026-06") // retire old secret after its tokens expire
 ```
 
 `RS256` to `RS512`, `PS256` to `PS512`, `ES256` to `ES512` and `EdDSA`: a private key signs and
-its public key verifies, so a token can be checked by a program that could never make one. These
-go through `sign` and `verify`, with the keys of `valk.crypto`:
+its public key verifies, through `sign` / `sign_with` and `verify`, with the keys of `valk.crypto`:
 
 ```rust
 use jwt
@@ -129,21 +171,26 @@ let claims = jwt.verify(token, public, jwt.Options { algorithm: jwt.Algorithm.es
 ```
 
 A token from an OAuth or OpenID Connect provider is checked with the keys it publishes as a JWKS
-document; `verify_with_keys` picks the key the token's `kid` names:
+document; `verify_with_keys` and `verify_with_keys_to[T]` pick the key the token's `kid` names
+(`KeySet` supports `from_jwks`, `add`, `add_with_algorithm`, `get`, `has`, `remove`, `clear`,
+`length`, `key_ids`):
 
 ```rust
 let keys = jwt.KeySet.from_jwks(jwks_text) ! panic("%{E.message}")
 let claims = jwt.verify_with_keys(token, keys, jwt.Options { algorithm: jwt.Algorithm.rs256, issuer: "https://accounts.google.com" }) ! panic("%{E.message}")
 ```
 
-`JwksClient` fetches and caches a provider's JWKS URL for you, and automatically refreshes once
-when a token arrives with an unknown `kid` (rate-limited by `min_refresh_seconds` so bogus key
-ids cannot hammer the endpoint):
+`JwksClient` is thread-safe (`$atomic`, safe to share across coroutines and multi-worker
+`http.Server` threads), coalesces concurrent refreshes (singleflight), validates token syntax and
+algorithm before issuing any network request, rate-limits unknown-`kid` refreshes, and optionally
+honors HTTP `Cache-Control` headers:
 
 ```rust
 let jwks = jwt.JwksClient.new("https://accounts.google.com/.well-known/jwks.json", .{
-    cache_ttl_seconds: 300     // cache duration in seconds (default 300)
-    min_refresh_seconds: 10    // cooldown between unknown-kid refreshes (default 10)
+    cache_ttl_seconds: 300       // cache duration in seconds (default 300)
+    min_refresh_seconds: 10      // cooldown between unknown-kid refreshes (default 10)
+    max_response_bytes: 1048576  // max JWKS response size in bytes (default 1 MiB)
+    respect_cache_control: true  // honor Cache-Control max-age / no-store (clamped)
 })
 let claims = jwks.verify(token, jwt.Options { algorithm: jwt.Algorithm.rs256, issuer: "https://accounts.google.com" }) ! panic("%{E.message}")
 ```

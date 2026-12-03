@@ -5,8 +5,8 @@ use valk.crypto
 ///
 /// The signature is checked against the algorithm the caller expects, not against the one the
 /// token names: a token cannot choose how it is verified, which is the mistake `alg: none`
-/// attacks are built on. `exp` and `nbf` are checked as well, and the audience and issuer when
-/// `options` names them.
+/// attacks are built on. `exp` and `nbf` are checked as well, and any audience, issuer, subject,
+/// type, or age requirements configured on `options`.
 ///
 /// ```valk
 /// let claims = jwt.decode(token, secret) ! {
@@ -19,39 +19,201 @@ use valk.crypto
 /// checked by `verify`. An `options.algorithm` of another kind throws `algorithm`, and an empty
 /// secret throws `key`.
 + fn decode(token: String, secret: String, options: Options (.{})) Claims !Error {
-    if !is_hmac(options.algorithm) {
-        throw .algorithm(algorithm_name(options.algorithm) + " tokens are checked with a public key, through verify")
-    }
+    return decode_bytes(token, secret, options) !>
+}
+
+/// Reads a token from raw bytes, checks its HMAC signature with `secret`, and returns `Claims`.
+///
+/// Avoids copying or splitting the token string before verification.
++ fn decode_bytes(token: local &[u8], secret: local &[u8], options: Options (.{})) Claims !Error {
+    validate_allowed_algorithms(options, true) !>
     // Anyone can sign with an empty secret
     if secret.length == 0 : throw .key("The secret is empty")
-    let token_parts = split_token(token, options) !>
-    if !crypto.Hmac.verify(token_parts.signing_input, token_parts.signature, hash_of(options.algorithm), secret) {
-        throw .signature("The signature of this token does not belong to it")
-    }
-    return accept(token_parts, options) !>
+    let parsed = parse_header_for_options(token, options) !>
+    verify_hmac_signature(token, parsed, secret) !>
+    return accept_claims(token, parsed, options) !>
+}
+
+/// Reads a token into a class or struct of your own, checking it the way `decode` does.
+///
+/// Decodes the verified payload directly into `T` without materializing an intermediate
+/// `json.Value` tree.
++ fn decode_to[T](token: String, secret: String, options: Options (.{})) T !Error {
+    return decode_bytes_to[T](token, secret, options) !>
+}
+
+/// Reads a token from raw bytes directly into `T`, checking it the way `decode_bytes` does.
++ fn decode_bytes_to[T](token: local &[u8], secret: local &[u8], options: Options (.{})) T !Error {
+    validate_allowed_algorithms(options, true) !>
+    if secret.length == 0 : throw .key("The secret is empty")
+    let parsed = parse_header_for_options(token, options) !>
+    verify_hmac_signature(token, parsed, secret) !>
+    return accept_to[T](token, parsed, options) !>
 }
 
 /// Reads a token, checks its signature with a public key, and returns what it says.
 ///
-/// For the RSA, ECDSA and EdDSA algorithms; `options.algorithm` says which one the token must
-/// use, and the claims are checked as `decode` checks them. Throws `algorithm` for an HMAC
-/// algorithm, which `decode` checks with a secret, and `key` when the key does not fit the
-/// algorithm.
+/// For the RSA, ECDSA and EdDSA algorithms; `options.algorithm` (or `options.algorithms`) says
+/// which algorithm the token must use, and the claims are checked as `decode` checks them. Throws
+/// `algorithm` for an HMAC algorithm, which `decode` checks with a secret, and `key` when the key
+/// does not fit the algorithm (including RSA keys smaller than 2048 bits unless
+/// `options.allow_weak_rsa_keys` is set).
 ///
 /// ```valk
 /// let key = crypto.PublicKey.from_pem(pem) ! panic("not a key")
 /// let claims = jwt.verify(token, key, jwt.Options { algorithm: jwt.Algorithm.rs256 }) ! panic("%{E.message}")
 /// ```
 + fn verify(token: String, key: crypto.PublicKey, options: Options) Claims !Error {
-    if is_hmac(options.algorithm) {
-        throw .algorithm(algorithm_name(options.algorithm) + " tokens are checked with a secret, through decode")
+    return verify_bytes(token, key, options) !>
+}
+
+/// Reads a token from raw bytes, checks its asymmetric signature with `key`, and returns `Claims`.
++ fn verify_bytes(token: local &[u8], key: crypto.PublicKey, options: Options) Claims !Error {
+    validate_allowed_algorithms(options, false) !>
+    if !isset(options.algorithms) {
+        if !key_fits(options.algorithm, key.key_type(), key.bits(), options.allow_weak_rsa_keys) {
+            throw .key("This key cannot check " + algorithm_name(options.algorithm) + " signatures")
+        }
     }
-    let algorithm = options.algorithm
-    if !key_fits(algorithm, key.key_type(), key.bits()) {
+    let parsed = parse_header_for_options(token, options) !>
+    verify_asymmetric_signature(token, parsed, key, options) !>
+    return accept_claims(token, parsed, options) !>
+}
+
+/// Reads a token into a class or struct of your own, checking it the way `verify` does.
+///
+/// Decodes the verified payload directly into `T` without materializing an intermediate
+/// `json.Value` tree.
++ fn verify_to[T](token: String, key: crypto.PublicKey, options: Options) T !Error {
+    return verify_bytes_to[T](token, key, options) !>
+}
+
+/// Reads a token from raw bytes directly into `T`, checking it the way `verify_bytes` does.
++ fn verify_bytes_to[T](token: local &[u8], key: crypto.PublicKey, options: Options) T !Error {
+    validate_allowed_algorithms(options, false) !>
+    if !isset(options.algorithms) {
+        if !key_fits(options.algorithm, key.key_type(), key.bits(), options.allow_weak_rsa_keys) {
+            throw .key("This key cannot check " + algorithm_name(options.algorithm) + " signatures")
+        }
+    }
+    let parsed = parse_header_for_options(token, options) !>
+    verify_asymmetric_signature(token, parsed, key, options) !>
+    return accept_to[T](token, parsed, options) !>
+}
+
+/// Reads the JOSE header of a token without verifying its signature.
+///
+/// Useful for inspecting `kid`, `alg`, `typ`, or custom routing parameters before selecting a
+/// verification key. Nothing returned by this function may be trusted until the token is verified.
+/// Enforces `max_token_bytes` (default 16 KiB; 0 disables) and 3-part compact JWT syntax.
++ fn decode_header(token: String, max_token_bytes: uint (DEFAULT_MAX_TOKEN_BYTES)) Header !Error {
+    return decode_header_bytes(token, max_token_bytes) !>
+}
+
+/// Reads the JOSE header of a token from raw bytes without verifying its signature.
++ fn decode_header_bytes(token: local &[u8], max_token_bytes: uint (DEFAULT_MAX_TOKEN_BYTES)) Header !Error {
+    if max_token_bytes > 0 && token.length > max_token_bytes {
+        throw .syntax("Token exceeds the maximum allowed size of " + max_token_bytes + " bytes")
+    }
+    let dots = scan_token_dots(token) !>
+    let header_value = read_object_bytes(token.view(0, dots.dot1), "The header of this token is") !>
+    return build_header(header_value)
+}
+
+/// Reads what a token says without checking anything at all.
+///
+/// Nothing that comes out of this may be trusted: anyone can write a token. It is for looking at
+/// a token you already refused, or for reading the `iss` of one before you know which secret to
+/// check it with. Enforces `DEFAULT_MAX_TOKEN_BYTES` (16 KiB); use `decode_unverified_bytes` to
+/// customize the limit.
++ fn decode_unverified(token: String) Claims !Error {
+    return decode_unverified_bytes(token, DEFAULT_MAX_TOKEN_BYTES) !>
+}
+
+/// Reads what a token says from raw bytes without checking its signature or claims.
+///
+/// Set `max_token_bytes` to `0` to disable the token size limit.
++ fn decode_unverified_bytes(token: local &[u8], max_token_bytes: uint (DEFAULT_MAX_TOKEN_BYTES)) Claims !Error {
+    if max_token_bytes > 0 && token.length > max_token_bytes {
+        throw .syntax("Token exceeds the maximum allowed size of " + max_token_bytes + " bytes")
+    }
+    let dots = scan_token_dots(token) !>
+    let header = Header {}
+    let maybe_header = read_object_bytes(token.view(0, dots.dot1), "The header of this token is") !? null
+    if isset(maybe_header) : header = build_header(maybe_header)
+    return read_claims_bytes(token.view(dots.dot1 + 1, dots.dot2 - dots.dot1 - 1), header) !>
+}
+
+// Internal parsed token metadata (header parsed once; token slices are zero-copy views by dot index)
+class ParsedHeader {
+    header: Header
+    algorithm: Algorithm
+    dot1: uint
+    dot2: uint
+}
+
+fn build_header(value: json.Value) Header {
+    return Header {
+        alg: value.get("alg").string_value() !? ""
+        typ: value.get("typ").string_value() !? ""
+        kid: value.get("kid").string_value() !? ""
+        cty: value.get("cty").string_value() !? ""
+        data: value
+    }
+}
+
+// Checks token size, scans the 2 dots, parses header JSON once, rejects `crit`, and matches `alg`.
+fn parse_header_for_options(token: local &[u8], options: Options, scratch: ?ByteBuffer (null)) ParsedHeader !Error {
+    if options.max_token_bytes > 0 && token.length > options.max_token_bytes {
+        throw .syntax("Token exceeds the maximum allowed size of " + options.max_token_bytes + " bytes")
+    }
+    let dots = scan_token_dots(token) !>
+    let header_value = read_object_bytes(token.view(0, dots.dot1), "The header of this token is", scratch) !>
+    // RFC 7515: extensions marked critical must be understood, and this package knows none
+    if header_value.has("crit") {
+        throw .syntax("This token names critical header extensions that are not supported")
+    }
+    let header = build_header(header_value)
+    let resolved = match_allowed_algorithm(header.alg, options) !>
+    return ParsedHeader {
+        header: header
+        algorithm: resolved
+        dot1: dots.dot1
+        dot2: dots.dot2
+    }
+}
+
+// Verifies an HMAC signature using a stack buffer (no heap allocation for the decoded MAC).
+fn verify_hmac_signature(token: local &[u8], parsed: ParsedHeader, secret: local &[u8]) !Error {
+    let sig_slice = token.view(parsed.dot2 + 1, token.length - parsed.dot2 - 1)
+    let sig_buf: [u8 x 64] = @undefined
+    let sig_len = decode_hmac_signature(sig_slice, &sig_buf) !>
+    let signing_input = token.view(0, parsed.dot2)
+    if !crypto.Hmac.verify(signing_input, &sig_buf[0 .. sig_len], hash_of(parsed.algorithm), secret) {
+        throw .signature("The signature of this token does not belong to it")
+    }
+}
+
+// Decodes an unpadded base64url HMAC signature into `out` (at least 64 bytes).
+// Still strictly validates base64url syntax even when the decoded length exceeds 64 bytes.
+fn decode_hmac_signature(sig_slice: local &[u8], out: local mut &[u8]) uint !Error {
+    let cap = base64url_decoded_size(sig_slice.length)
+    if cap > out.length {
+        // Validate base64url syntax first so malformed tokens throw .syntax rather than .signature
+        decode_part_bytes(sig_slice) !>
+        throw .signature("The signature of this token does not belong to it")
+    }
+    return internal_base64url_decode_in(sig_slice, out, false) !>
+}
+
+// Verifies an RSA / ECDSA / EdDSA signature against `key`.
+fn verify_asymmetric_signature(token: local &[u8], parsed: ParsedHeader, key: crypto.PublicKey, options: Options) !Error {
+    let algorithm = parsed.algorithm
+    if !key_fits(algorithm, key.key_type(), key.bits(), options.allow_weak_rsa_keys) {
         throw .key("This key cannot check " + algorithm_name(algorithm) + " signatures")
     }
-    let token_parts = split_token(token, options) !>
-    let signature = token_parts.signature
+    let sig_slice = token.view(parsed.dot2 + 1, token.length - parsed.dot2 - 1)
+    let signature = decode_part_bytes(sig_slice) !>
     // JWS writes ECDSA signatures as r and s side by side; the key checks DER
     if is_ecdsa(algorithm) {
         let size = (ec_bits(algorithm) + 7) / 8
@@ -62,98 +224,55 @@ use valk.crypto
             throw .signature("The signature of this token does not belong to it")
         }
     }
-    if !key.verify(token_parts.signing_input, signature, signature_algorithm(algorithm)) {
+    let signing_input = token.view(0, parsed.dot2)
+    if !key.verify(signing_input, signature, signature_algorithm(algorithm)) {
         throw .signature("The signature of this token does not belong to it")
     }
-    return accept(token_parts, options) !>
 }
 
-/// Reads a token into a class or struct of your own, checking it the way `verify` does.
-+ fn verify_to[T](token: String, key: crypto.PublicKey, options: Options) T !Error {
-    let claims = verify(token, key, options) !>
-    return claims.to_type[T]() !>
-}
-
-class TokenParts {
-    header: json.Value
-    payload_text: String
-    signing_input: String
-    signature: String
-}
-
-// Splits a token and checks that its header names the algorithm the caller expects
-fn split_token(token: String, options: Options) TokenParts !Error {
-    let parts = token.split(".")
-    if parts.length != 3 {
-        throw .syntax("A token is three parts separated by dots, this one has " + parts.length)
-    }
-    let header_text = parts.get(0) !? ""
-    let payload_text = parts.get(1) !? ""
-    let signature_text = parts.get(2) !? ""
-
-    // The header says which algorithm the token claims to use; it is only trusted to disagree
-    let header = read_object(header_text, "The header of this token is") !>
-    // RFC 7515: extensions marked critical must be understood, and this package knows none
-    if header.has("crit") {
-        throw .syntax("This token names critical header extensions that are not supported")
-    }
-    let named = header.get("alg").string_value() !? ""
-    let expected = algorithm_name(options.algorithm)
-    if named != expected {
-        throw .algorithm("This token is signed with '" + named + "' where '" + expected + "' was expected")
-    }
-    return TokenParts {
-        header: header
-        payload_text: payload_text
-        signing_input: header_text + "." + payload_text
-        signature: decode_part(signature_text) !>
-    }
-}
-
-// A part of a token: base64url without padding, nothing else
-fn decode_part(text: String) String !Error {
-    if text.contains("=") : throw .syntax("A part of the token is not valid base64url")
-    return base64url_decode(text) !>
-}
-
-// A header or the claims: a JSON object; `what` reads as "The header of this token is"
-fn read_object(text: String, what: String) json.Value !Error {
-    let value = json.decode(decode_part(text) !>) ! {
+// A header or claims segment: unpadded base64url holding a JSON object within safe limits.
+fn read_object_bytes(text: local &[u8], what: String, scratch: ?ByteBuffer (null)) json.Value !Error {
+    let raw = decode_part_bytes(text, scratch) !>
+    let value = json.decode(raw, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
         throw .syntax(what + " not valid JSON")
     }
     if !value.is_object : throw .syntax(what + " not a JSON object")
     return value
 }
 
-// The claims of a token whose signature was found good, checked against `options`
-fn accept(token_parts: TokenParts, options: Options) Claims !Error {
-    let claims = read_claims(token_parts.payload_text) !>
+fn check_header_requirements(header: Header, options: Options) !Error {
+    if options.required_type.length > 0 && !header.typ.equals_ignore_ascii_case(options.required_type) {
+        throw .claim("This token has type '" + header.typ + "', not '" + options.required_type + "'")
+    }
+}
+
+// Full Claims path (after signature verification succeeds).
+fn accept_claims(token: local &[u8], parsed: ParsedHeader, options: Options, scratch: ?ByteBuffer (null)) Claims !Error {
+    check_header_requirements(parsed.header, options) !>
+    let payload_slice = token.view(parsed.dot1 + 1, parsed.dot2 - parsed.dot1 - 1)
+    let claims = read_claims_bytes(payload_slice, parsed.header, scratch) !>
     check_claims(claims, options) !>
     return claims
 }
 
-/// Reads a token into a class or struct of your own, checking it the way `decode` does.
-+ fn decode_to[T](token: String, secret: String, options: Options (.{})) T !Error {
-    let claims = decode(token, secret, options) !>
-    return claims.to_type[T]() !>
-}
-
-/// Reads what a token says without checking anything at all.
-///
-/// Nothing that comes out of this may be trusted: anyone can write a token. It is for looking at
-/// a token you already refused, or for reading the `iss` of one before you know which secret to
-/// check it with.
-+ fn decode_unverified(token: String) Claims !Error {
-    let parts = token.split(".")
-    if parts.length != 3 {
-        throw .syntax("A token is three parts separated by dots, this one has " + parts.length)
+// Fast typed path: validates claims with zero-map `json.read` View, then parses directly into `T`.
+fn accept_to[T](token: local &[u8], parsed: ParsedHeader, options: Options, scratch: ?ByteBuffer (null)) T !Error {
+    check_header_requirements(parsed.header, options) !>
+    let payload_slice = token.view(parsed.dot1 + 1, parsed.dot2 - parsed.dot1 - 1)
+    let raw = decode_part_bytes(payload_slice, scratch) !>
+    let view = json.read(raw, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
+        throw .syntax("The claims of this token are not valid JSON")
     }
-    return read_claims(parts.get(1) !? "") !>
+    if !view.is_object : throw .syntax("The claims of this token are not a JSON object")
+    check_claims_view(view, options) !>
+    return json.decode_to[T](raw, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
+        throw .claim("The claims of this token do not fit the type they were read into")
+    }
 }
 
-fn read_claims(payload_text: String) Claims !Error {
-    let data = read_object(payload_text, "The claims of this token are") !>
-    // `aud` is a string or a list of strings
+fn read_claims_bytes(payload_slice: local &[u8], header: Header, scratch: ?ByteBuffer (null)) Claims !Error {
+    let data = read_object_bytes(payload_slice, "The claims of this token are", scratch) !>
+    // `aud` is a string or a list of strings (lenient here for decode_unverified; strict in check_claims)
     let audiences = Array[String]{}
     let aud = data.get("aud")
     if aud.is_array {
@@ -175,12 +294,17 @@ fn read_claims(payload_text: String) Claims !Error {
         not_before: claim_seconds(data, "nbf")
         issued_at: claim_seconds(data, "iat")
         data: data
+        header: header
     }
 }
 
 // A time claim as a field: whole seconds, 0 when absent or not after the epoch
 fn claim_seconds(data: json.Value, name: String) uint {
     let value = data.get(name).float_value() !? 0.0
+    return float_to_claim_seconds(value)
+}
+
+fn float_to_claim_seconds(value: float) uint {
     if value < 1.0 : return 0
     if value >= 18446744073709549568.0 : return 18446744073709549568.0.to(uint)
     return value.to(uint)
@@ -194,29 +318,149 @@ fn time_claim(data: json.Value, name: String) ?float !Error {
     }
 }
 
-fn check_claims(claims: Claims, options: Options) !Error {
-    let now = now_seconds().to(float)
+fn time_claim_view(view: json.View, name: String) ?float !Error {
+    if !view.has(name) : return null
+    return view.get(name).float_value() ! {
+        throw .claim("The '" + name + "' of this token is not a number of seconds")
+    }
+}
+
+fn check_string_claim(data: json.Value, name: String) !Error {
+    if data.has(name) && !data.get(name).is_string {
+        throw .claim("The '" + name + "' of this token is not a string")
+    }
+}
+
+fn check_aud_claim(data: json.Value) !Error {
+    if !data.has("aud") : return
+    let aud = data.get("aud")
+    if aud.is_string : return
+    if aud.is_array {
+        each aud.array as item {
+            if !item.is_string {
+                throw .claim("The 'aud' of this token must be a string or an array of strings")
+            }
+        }
+        return
+    }
+    throw .claim("The 'aud' of this token must be a string or an array of strings")
+}
+
+fn check_time_and_standard_claims(
+    exp: ?float,
+    nbf: ?float,
+    iat: ?float,
+    issuer: String,
+    subject: String,
+    audiences: Array[String],
+    options: Options
+) !Error {
+    let now = (options.now_seconds ?? now_seconds()).to(float)
     let leeway = options.leeway_seconds.to(float)
 
-    let exp = time_claim(claims.data, "exp") !>
     if isset(exp) {
         if now >= exp + leeway {
-            throw .expired("This token expired at " + claims.expires_at)
+            throw .expired("This token expired at " + float_to_claim_seconds(exp))
         }
     } else if options.require_expiry {
         throw .claim("This token has no 'exp', which is required here")
     }
 
-    let nbf = time_claim(claims.data, "nbf") !>
-    if isset(nbf) && now + leeway < nbf {
-        throw .not_yet_valid("This token is not valid before " + claims.not_before)
+    if isset(nbf) {
+        if now + leeway < nbf {
+            throw .not_yet_valid("This token is not valid before " + float_to_claim_seconds(nbf))
+        }
+    } else if options.require_not_before {
+        throw .claim("This token has no 'nbf', which is required here")
     }
-    time_claim(claims.data, "iat") !>
 
-    if options.audience.length > 0 && !claims.audiences.contains(options.audience) {
-        throw .claim("This token is for '" + claims.audiences.join("', '") + "', not for '" + options.audience + "'")
+    if isset(iat) {
+        if options.max_age_seconds > 0 {
+            if iat > now + leeway {
+                throw .not_yet_valid("This token's 'iat' lies in the future")
+            }
+            if now >= iat + options.max_age_seconds.to(float) + leeway {
+                throw .expired("This token exceeds the maximum allowed age of " + options.max_age_seconds + " seconds")
+            }
+        }
+    } else if options.require_issued_at || options.max_age_seconds > 0 {
+        throw .claim("This token has no 'iat', which is required here")
     }
-    if options.issuer.length > 0 && claims.issuer != options.issuer {
-        throw .claim("This token is from '" + claims.issuer + "', not from '" + options.issuer + "'")
+
+    if options.audience.length > 0 && !audiences.contains(options.audience) {
+        throw .claim("This token is for '" + audiences.join("', '") + "', not for '" + options.audience + "'")
     }
+    let allowed_auds = options.audiences
+    if isset(allowed_auds) && allowed_auds.length > 0 {
+        let matched = false
+        each allowed_auds as allowed {
+            if audiences.contains(allowed) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            throw .claim("This token is for '" + audiences.join("', '") + "', which matches none of the expected audiences")
+        }
+    }
+
+    if options.issuer.length > 0 && issuer != options.issuer {
+        throw .claim("This token is from '" + issuer + "', not from '" + options.issuer + "'")
+    }
+    let allowed_iss = options.issuers
+    if isset(allowed_iss) && allowed_iss.length > 0 && !allowed_iss.contains(issuer) {
+        throw .claim("This token is from '" + issuer + "', which is not an accepted issuer")
+    }
+
+    if options.subject.length > 0 && subject != options.subject {
+        throw .claim("This token is for subject '" + subject + "', not for '" + options.subject + "'")
+    }
+}
+
+fn check_claims(claims: Claims, options: Options) !Error {
+    let data = claims.data
+    let exp = time_claim(data, "exp") !>
+    let nbf = time_claim(data, "nbf") !>
+    let iat = time_claim(data, "iat") !>
+    check_string_claim(data, "iss") !>
+    check_string_claim(data, "sub") !>
+    check_string_claim(data, "jti") !>
+    check_aud_claim(data) !>
+    check_time_and_standard_claims(exp, nbf, iat, claims.issuer, claims.subject, claims.audiences, options) !>
+}
+
+fn check_claims_view(view: json.View, options: Options) !Error {
+    let exp = time_claim_view(view, "exp") !>
+    let nbf = time_claim_view(view, "nbf") !>
+    let iat = time_claim_view(view, "iat") !>
+
+    let issuer = ""
+    if view.has("iss") {
+        issuer = view.get("iss").string_value() ! throw .claim("The 'iss' of this token is not a string")
+    }
+    let subject = ""
+    if view.has("sub") {
+        subject = view.get("sub").string_value() ! throw .claim("The 'sub' of this token is not a string")
+    }
+    if view.has("jti") && !view.get("jti").is_string {
+        throw .claim("The 'jti' of this token is not a string")
+    }
+
+    let audiences = Array[String]{}
+    if view.has("aud") {
+        let aud = view.get("aud")
+        if aud.is_string {
+            let name = aud.string_value() !? ""
+            if name.length > 0 : audiences.append(name)
+        } else if aud.is_array {
+            each aud as item {
+                let name = item.string_value() ! throw .claim("The 'aud' of this token must be a string or an array of strings")
+                if name.length > 0 : audiences.append(name)
+            }
+        } else {
+            throw .claim("The 'aud' of this token must be a string or an array of strings")
+        }
+    }
+
+    check_time_and_standard_claims(exp, nbf, iat, issuer, subject, audiences, options) !>
 }

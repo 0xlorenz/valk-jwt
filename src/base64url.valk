@@ -1,40 +1,287 @@
-use valk.crypto
+use valk.io
 
-// JWT writes its parts in base64url without padding: `+` and `/` become `-` and `_`, and the
-// `=` at the end is left off.
+// JWT writes its parts in base64url without padding (RFC 4648 section 5):
+// `+` and `/` become `-` and `_`, and trailing `=` padding is omitted.
+
+// Multiple of both 3 and 4 for clean streaming block boundaries
+value B64URL_ENCODE_CHUNK (384)
+value B64URL_DECODE_CHUNK (512)
+
+global b64url_encode_table: [u8 x 64] ({
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+    'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', '_'
+})
+
+// 256-byte ASCII lookup table: valid RFC 4648 base64url chars map to 0..63, all others to 0xFF.
+global b64url_decode_table: [u8 x 256] ({
+    // 0..15
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    // 16..31
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    // 32..47 ('-' = 45 -> 62)
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 62,   0xFF, 0xFF,
+    // 48..63 ('0'..'9' = 48..57 -> 52..61)
+    52,   53,   54,   55,   56,   57,   58,   59,   60,   61,   0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    // 64..79 ('A'..'O' = 65..79 -> 0..14)
+    0xFF, 0,    1,    2,    3,    4,    5,    6,    7,    8,    9,    10,   11,   12,   13,   14,
+    // 80..95 ('P'..'Z' = 80..90 -> 15..25, '_' = 95 -> 63)
+    15,   16,   17,   18,   19,   20,   21,   22,   23,   24,   25,   0xFF, 0xFF, 0xFF, 0xFF, 63,
+    // 96..111 ('a'..'o' = 97..111 -> 26..40)
+    0xFF, 26,   27,   28,   29,   30,   31,   32,   33,   34,   35,   36,   37,   38,   39,   40,
+    // 112..127 ('p'..'z' = 112..122 -> 41..51)
+    41,   42,   43,   44,   45,   46,   47,   48,   49,   50,   51,   0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    // 128..255
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+})
+
+/// Returns the exact number of unpadded base64url characters that encode `length` bytes.
++ fn base64url_encoded_size(length: uint) uint {
+    let groups = length / 3
+    let rem = length % 3
+    let full = groups.checked_multiply(4) ! panic("base64url_encoded_size: length overflows uint")
+    if rem == 0 : return full
+    return full.checked_add(rem + 1) ! panic("base64url_encoded_size: length overflows uint")
+}
+
+/// Returns the maximum number of decoded bytes that `length` base64url characters can produce.
++ fn base64url_decoded_size(length: uint) uint {
+    let groups = length / 4
+    let rem = length % 4
+    let tail: uint = rem >= 2 ? rem - 1 : 0
+    return groups * 3 + tail
+}
+
+/// Writes `data` encoded as unpadded base64url (`-` and `_`, no `=`) into `out` and returns the
+/// number of bytes written.
+///
+/// Panics when `out.length < base64url_encoded_size(data.length)`.
++ fn base64url_encode_in(data: local &[u8], out: local mut &[u8]) uint {
+    let len = data.length
+    let needed = base64url_encoded_size(len)
+    if out.length < needed {
+        panic("base64url_encode_in: output buffer too small (" + out.length + " < " + needed + ")")
+    }
+    let full_len = (len / 3) * 3
+    let i: uint = 0
+    let o: uint = 0
+    while i < full_len {
+        let b0 = data[i].to(uint)
+        let b1 = data[i + 1].to(uint)
+        let b2 = data[i + 2].to(uint)
+        let n = (b0 << 16) | (b1 << 8) | b2
+        out[o] = b64url_encode_table[(n >> 18) & 0x3F]
+        out[o + 1] = b64url_encode_table[(n >> 12) & 0x3F]
+        out[o + 2] = b64url_encode_table[(n >> 6) & 0x3F]
+        out[o + 3] = b64url_encode_table[n & 0x3F]
+        i += 3
+        o += 4
+    }
+    let rem = len - full_len
+    if rem == 1 {
+        let b0 = data[i].to(uint)
+        out[o] = b64url_encode_table[b0 >> 2]
+        out[o + 1] = b64url_encode_table[(b0 & 0x03) << 4]
+        o += 2
+    } else if rem == 2 {
+        let b0 = data[i].to(uint)
+        let b1 = data[i + 1].to(uint)
+        out[o] = b64url_encode_table[b0 >> 2]
+        out[o + 1] = b64url_encode_table[((b0 & 0x03) << 4) | (b1 >> 4)]
+        out[o + 2] = b64url_encode_table[(b1 & 0x0F) << 2]
+        o += 3
+    }
+    return o
+}
+
+/// Writes `data` encoded as unpadded base64url to `out` and returns the bytes written.
++ fn base64url_encode_into(data: local &[u8], out: io.Writer) uint !io.IoError {
+    let buf: [u8 x 512] = @undefined
+    let written: uint = 0
+    let pos: uint = 0
+    while pos < data.length {
+        let take = data.length - pos
+        if take > B64URL_ENCODE_CHUNK : take = B64URL_ENCODE_CHUNK
+        let n = base64url_encode_in(data.view(pos, take), &buf)
+        io.write_all(out, &buf[0 .. n]) !>
+        written += n
+        pos += take
+    }
+    return written
+}
 
 /// Writes bytes the way a token writes them: base64url, without the `=` padding.
 ///
 /// Every part of a token is written this way, so a program that builds a header of its own, or
 /// reads a key out of a JWK, needs the same encoding.
 + fn base64url_encode(data: String) String {
-    let text = crypto.base64_encode(data)
-    let out = ByteBuffer.new(text.length)
-    each text as ch {
-        if ch == '=' : continue
-        if ch == '+' : out.write_byte('-')
-        else if ch == '/' : out.write_byte('_')
-        else : out.write_byte(ch)
+    return base64url_encode_bytes(data)
+}
+
+/// Encodes raw bytes as unpadded base64url and returns the resulting `String`.
++ fn base64url_encode_bytes(data: local &[u8]) String {
+    let needed = base64url_encoded_size(data.length)
+    if needed == 0 : return ""
+    let buf = ByteBuffer.new(needed)
+    buf.resize(needed)
+    base64url_encode_in(data, buf)
+    return buf.to_string()
+}
+
+// Appends base64url-encoded `data` directly into `buf` without intermediate allocations.
+fn base64url_append(buf: ByteBuffer, data: local &[u8]) uint {
+    let needed = base64url_encoded_size(data.length)
+    if needed == 0 : return 0
+    buf.reserve(needed)
+    let spare = buf.view_spare(needed)
+    let written = base64url_encode_in(data, spare)
+    buf.skip(written)
+    return written
+}
+
+// Single-pass strict RFC 4648 base64url decoder.
+// When `allow_padding` is true, optional trailing `=` padding is accepted only when total length
+// is a multiple of 4 and the padding count matches the final quantum (1 for 3 chars, 2 for 2 chars).
+// Non-canonical trailing bits are always rejected.
+fn internal_base64url_decode_in(text: local &[u8], out: local mut &[u8], allow_padding: bool) uint !Error {
+    let len = text.length
+    if len == 0 : return 0
+
+    let padding: uint = 0
+    if allow_padding {
+        while padding < len && text[len - 1 - padding] == '=' {
+            padding++
+            if padding > 2 : throw .syntax("A part of the token is not valid base64url")
+        }
+        if padding > 0 && len % 4 != 0 {
+            throw .syntax("A part of the token is not valid base64url")
+        }
     }
-    return out.to_string()
+
+    let data_len = len - padding
+    let left_over = data_len % 4
+    if left_over == 1 : throw .syntax("A part of the token is not valid base64url")
+    if padding == 1 && left_over != 3 : throw .syntax("A part of the token is not valid base64url")
+    if padding == 2 && left_over != 2 : throw .syntax("A part of the token is not valid base64url")
+
+    let decoded_len = (data_len / 4) * 3 + (left_over == 2 ? 1 : (left_over == 3 ? 2 : 0))
+    if out.length < decoded_len {
+        panic("base64url_decode_in: output buffer too small (" + out.length + " < " + decoded_len + ")")
+    }
+
+    let full_len = data_len - left_over
+    let i: uint = 0
+    let o: uint = 0
+    while i < full_len {
+        let v0 = b64url_decode_table[text[i].to(uint)]
+        let v1 = b64url_decode_table[text[i + 1].to(uint)]
+        let v2 = b64url_decode_table[text[i + 2].to(uint)]
+        let v3 = b64url_decode_table[text[i + 3].to(uint)]
+        if (v0 | v1 | v2 | v3) >= 64 : throw .syntax("A part of the token is not valid base64url")
+        let n = (v0.to(uint) << 18) | (v1.to(uint) << 12) | (v2.to(uint) << 6) | v3.to(uint)
+        out[o] = (n >> 16).to(u8)
+        out[o + 1] = ((n >> 8) & 0xFF).to(u8)
+        out[o + 2] = (n & 0xFF).to(u8)
+        i += 4
+        o += 3
+    }
+
+    if left_over == 2 {
+        let v0 = b64url_decode_table[text[i].to(uint)]
+        let v1 = b64url_decode_table[text[i + 1].to(uint)]
+        if (v0 | v1) >= 64 : throw .syntax("A part of the token is not valid base64url")
+        // Unused low 4 bits must be zero (canonical encoding)
+        if (v1 & 0x0F) != 0 : throw .syntax("A part of the token is not valid base64url")
+        out[o] = ((v0.to(uint) << 2) | (v1.to(uint) >> 4)).to(u8)
+        o += 1
+    } else if left_over == 3 {
+        let v0 = b64url_decode_table[text[i].to(uint)]
+        let v1 = b64url_decode_table[text[i + 1].to(uint)]
+        let v2 = b64url_decode_table[text[i + 2].to(uint)]
+        if (v0 | v1 | v2) >= 64 : throw .syntax("A part of the token is not valid base64url")
+        // Unused low 2 bits must be zero (canonical encoding)
+        if (v2 & 0x03) != 0 : throw .syntax("A part of the token is not valid base64url")
+        let n = (v0.to(uint) << 12) | (v1.to(uint) << 6) | v2.to(uint)
+        out[o] = (n >> 10).to(u8)
+        out[o + 1] = ((n >> 2) & 0xFF).to(u8)
+        o += 2
+    }
+
+    return o
+}
+
+/// Decodes base64url (with or without valid `=` padding) into `out` and returns the bytes written.
+///
+/// Rejects standard base64 `+`/`/`, whitespace, line breaks, malformed padding, and non-canonical
+/// trailing bits with `syntax`. Panics when `out.length < base64url_decoded_size(text.length)`
+/// (or the exact decoded length of `text`).
++ fn base64url_decode_in(text: local &[u8], out: local mut &[u8]) uint !Error {
+    return internal_base64url_decode_in(text, out, true) !>
+}
+
+/// Decodes base64url (with or without valid `=` padding) and writes the bytes to `out`.
+///
+/// Processes input in fixed 512-character blocks without heap allocation. Throws `StreamError.jwt`
+/// on invalid base64url syntax and `StreamError.io` when `out` fails.
++ fn base64url_decode_into(text: local &[u8], out: io.Writer) uint !StreamError {
+    let buf: [u8 x 384] = @undefined
+    let written: uint = 0
+    let pos: uint = 0
+    while pos < text.length {
+        let take = text.length - pos
+        let is_final = take <= B64URL_DECODE_CHUNK
+        if !is_final : take = B64URL_DECODE_CHUNK
+        let n = internal_base64url_decode_in(text.view(pos, take), &buf, is_final) ! {
+            throw .jwt(E)
+        }
+        if n > 0 {
+            io.write_all(out, &buf[0 .. n]) ! throw .io(E)
+            written += n
+        }
+        pos += take
+    }
+    return written
 }
 
 /// Reads base64url, with or without the padding. Throws `syntax` when the text is not that.
 + fn base64url_decode(text: String) String !Error {
-    let out = ByteBuffer.new(text.length + 4)
-    let padding: uint = 0
-    each text as ch {
-        if padding > 0 && ch != '=' : throw .syntax("A part of the token is not valid base64url")
-        if ch == '-' : out.write_byte('+')
-        else if ch == '_' : out.write_byte('/')
-        else if ch == '=' : padding++
-        else if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') : out.write_byte(ch)
-        else : throw .syntax("A part of the token is not valid base64url")
+    return base64url_decode_bytes(text) !>
+}
+
+/// Decodes base64url bytes (with or without valid `=` padding) into a `String`.
++ fn base64url_decode_bytes(text: local &[u8]) String !Error {
+    let cap = base64url_decoded_size(text.length)
+    if cap == 0 {
+        // Still validate non-empty invalid inputs like "=" or "A"
+        let empty: [u8 x 1] = @undefined
+        internal_base64url_decode_in(text, &empty, true) !>
+        return ""
     }
-    if padding > 2 : throw .syntax("A part of the token is not valid base64url")
-    // The padding the encoder left off
-    while out.length % 4 != 0 : out.write_byte('=')
-    return crypto.base64_decode(out) ! {
-        throw .syntax("A part of the token is not valid base64url")
+    let buf = ByteBuffer.new(cap)
+    buf.resize(cap)
+    let n = internal_base64url_decode_in(text, buf, true) !>
+    return buf.range(0, n)
+}
+
+// Strict unpadded JWT part decoder returning a String (reusing `scratch` when provided).
+fn decode_part_bytes(text: local &[u8], scratch: ?ByteBuffer (null)) String !Error {
+    let cap = base64url_decoded_size(text.length)
+    if cap == 0 {
+        let empty: [u8 x 1] = @undefined
+        internal_base64url_decode_in(text, &empty, false) !>
+        return ""
     }
+    let buf = scratch ?? ByteBuffer.new(cap)
+    buf.clear()
+    buf.resize(cap)
+    let n = internal_base64url_decode_in(text, buf, false) !>
+    return buf.range(0, n)
 }

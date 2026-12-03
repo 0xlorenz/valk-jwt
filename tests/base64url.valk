@@ -1,0 +1,152 @@
+use jwt
+use valk.io
+
+class FailingWriter is io.Writer {
+    + fn write(data: local &[u8]) uint !io.IoError {
+        if data.length > 0 : throw .write
+        return 0
+    }
+}
+
+fn b64_fails_syntax(text: String) bool {
+    jwt.base64url_decode(text) ! return E is .syntax
+    return false
+}
+
+test "base64url: encode and decode round-trip and sizes" {
+    assert(jwt.base64url_encoded_size(0) == 0)
+    assert(jwt.base64url_encoded_size(1) == 2)
+    assert(jwt.base64url_encoded_size(2) == 3)
+    assert(jwt.base64url_encoded_size(3) == 4)
+    assert(jwt.base64url_encoded_size(4) == 6)
+    assert(jwt.base64url_decoded_size(0) == 0)
+    assert(jwt.base64url_decoded_size(2) == 1)
+    assert(jwt.base64url_decoded_size(3) == 2)
+    assert(jwt.base64url_decoded_size(4) == 3)
+
+    // Empty input
+    assert(jwt.base64url_encode("") == "")
+    assert((jwt.base64url_decode("") !!) == "")
+
+    // Standard RFC 4648 vectors (unpadded)
+    assert(jwt.base64url_encode("f") == "Zg")
+    assert(jwt.base64url_encode("fo") == "Zm8")
+    assert(jwt.base64url_encode("foo") == "Zm9v")
+    assert(jwt.base64url_encode("foob") == "Zm9vYg")
+    assert(jwt.base64url_encode("fooba") == "Zm9vYmE")
+    assert(jwt.base64url_encode("foobar") == "Zm9vYmFy")
+
+    // Both padded and unpadded valid inputs decode identically
+    assert((jwt.base64url_decode("Zg") !!) == "f")
+    assert((jwt.base64url_decode("Zg==") !!) == "f")
+    assert((jwt.base64url_decode("Zm8") !!) == "fo")
+    assert((jwt.base64url_decode("Zm8=") !!) == "fo")
+    assert((jwt.base64url_decode("Zm9v") !!) == "foo")
+    assert((jwt.base64url_decode("Zm9vYg==") !!) == "foob")
+    assert((jwt.base64url_decode("Zm9vYmE=") !!) == "fooba")
+
+    // All 256 byte values round-trip cleanly using URL-safe alphabet (- and _)
+    let all_bytes = ByteBuffer.new(256)
+    let b: uint = 0
+    while b < 256 {
+        all_bytes.write_byte(b.to(u8))
+        b++
+    }
+    let raw = all_bytes.to_string()
+    let enc = jwt.base64url_encode(raw)
+    assert(!enc.contains("+") && !enc.contains("/") && !enc.contains("="))
+    assert(enc.contains("-") && enc.contains("_"))
+    let dec = jwt.base64url_decode(enc) !!
+    assert(dec == raw)
+}
+
+test "base64url: malformed padding, non-canonical bits, and invalid chars are rejected" {
+    // Malformed padding variants (audit item 1)
+    assert(b64_fails_syntax("="))
+    assert(b64_fails_syntax("=="))
+    assert(b64_fails_syntax("==="))
+    assert(b64_fails_syntax("===="))
+    assert(b64_fails_syntax("A="))
+    assert(b64_fails_syntax("A==="))
+    assert(b64_fails_syntax("AA="))
+    assert(b64_fails_syntax("AAA=="))
+    assert(b64_fails_syntax("AAAA="))
+    assert(b64_fails_syntax("AAAA=="))
+    assert(b64_fails_syntax("AA=A"))
+    assert(b64_fails_syntax("=AAA"))
+    assert(b64_fails_syntax("A"))
+    assert(b64_fails_syntax("AAAAA"))
+
+    // Non-canonical trailing bits must be rejected
+    // For 2-char tail, low 4 bits of char 1 must be 0: 'A' (0) is valid, 'B' (1) is invalid
+    assert((jwt.base64url_decode("AA") !!).bytes == 1)
+    assert((jwt.base64url_decode("AA==") !!).bytes == 1)
+    assert(b64_fails_syntax("AB"))
+    assert(b64_fails_syntax("AB=="))
+    // For 3-char tail, low 2 bits of char 2 must be 0: 'A' (0) is valid, 'B' (1) is invalid
+    assert((jwt.base64url_decode("AAA") !!).bytes == 2)
+    assert((jwt.base64url_decode("AAA=") !!).bytes == 2)
+    assert(b64_fails_syntax("AAB"))
+    assert(b64_fails_syntax("AAB="))
+
+    // Standard base64 chars and whitespace are rejected
+    assert(b64_fails_syntax("ab+c"))
+    assert(b64_fails_syntax("ab/c"))
+    assert(b64_fails_syntax("Zm9v\n"))
+    assert(b64_fails_syntax("Zm9v\r"))
+    assert(b64_fails_syntax("Zm9v "))
+    assert(b64_fails_syntax("Zm\t9v"))
+}
+
+test "base64url: zero-alloc _in and streaming _into APIs" {
+    let input = "The quick brown fox jumps over the lazy dog! 0123456789 +/-_"
+    let enc_buf: [u8 x 128] = @undefined
+    let enc_len = jwt.base64url_encode_in(input, &enc_buf)
+    assert(enc_len == jwt.base64url_encoded_size(input.bytes))
+
+    let dec_buf: [u8 x 128] = @undefined
+    let dec_len = jwt.base64url_decode_in(&enc_buf[0 .. enc_len], &dec_buf) !!
+    assert(dec_len == input.bytes)
+    assert((&dec_buf[0 .. dec_len]).equals(input))
+
+    // Multi-chunk streaming (> 512 bytes)
+    let big = ByteBuffer.new(2048)
+    let i: uint = 0
+    while i < 1500 {
+        big.write_byte((i % 251).to(u8))
+        i++
+    }
+    let big_str = big.to_string()
+    let encoded_stream = ByteBuffer.new()
+    let written_enc = jwt.base64url_encode_into(big_str, encoded_stream) !!
+    assert(written_enc == encoded_stream.length)
+    assert(encoded_stream.to_string() == jwt.base64url_encode(big_str))
+
+    let decoded_stream = ByteBuffer.new()
+    let written_dec = jwt.base64url_decode_into(encoded_stream, decoded_stream) !!
+    assert(written_dec == big_str.bytes)
+    assert(decoded_stream.to_string() == big_str)
+
+    // Padded multi-chunk streaming
+    let padded_in = encoded_stream.to_string()
+    // 1500 % 3 == 0, add 1 byte so 1501 -> 2-char tail with ==
+    big.write_byte(0xAB)
+    let big_padded = jwt.base64url_encode(big.to_string()) + "=="
+    let decoded_padded = ByteBuffer.new()
+    let wp = jwt.base64url_decode_into(big_padded, decoded_padded) !!
+    assert(wp == 1501 && decoded_padded.to_string() == big.to_string())
+    assert(padded_in.length == 2000)
+
+    // StreamError distinguishes JWT syntax errors vs IO write errors
+    let bad_stream = false
+    jwt.base64url_decode_into("AAAA=", decoded_stream) ! {
+        bad_stream = E.is_jwt && !E.is_io && E.to_string() == E.message
+    }
+    assert(bad_stream)
+
+    let io_fail = false
+    jwt.base64url_decode_into("Zm9v", FailingWriter {}) ! {
+        io_fail = E.is_io && !E.is_jwt && E.message.contains("I/O")
+    }
+    assert(io_fail)
+}

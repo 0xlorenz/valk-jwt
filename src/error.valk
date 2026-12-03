@@ -1,3 +1,5 @@
+use valk.io
+
 /// Thrown when a token cannot be read or cannot be trusted.
 ///
 /// - `syntax`: the token is not three parts separated by dots, a part is not base64url without
@@ -39,6 +41,43 @@
             .claim(msg) => msg
             .key(msg) => msg
             .fetch(msg) => msg
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
+}
+
+/// Thrown by streaming I/O APIs (`base64url_decode_into`, `encode_into`, `sign_into`) that can
+/// fail with either an `io.IoError` or a `jwt.Error`.
++ union StreamError {
+    /// An underlying `io.Writer` failure.
+    io(io.IoError)
+    /// A JWT encoding, signing, validation, or base64url syntax error.
+    jwt(Error)
+
+    /// Returns true when the failure came from the underlying `io.Writer`.
+    + get is_io: bool {
+        return match this : bool {
+            .io(_) => true
+            default => false
+        }
+    }
+
+    /// Returns true when the failure is a `jwt.Error`.
+    + get is_jwt: bool {
+        return match this : bool {
+            .jwt(_) => true
+            default => false
+        }
+    }
+
+    /// Human-readable error message.
+    + get message: String {
+        return match this : String {
+            .io(err) => "I/O error: " + err.to_string()
+            .jwt(err) => err.message
         }
     }
 

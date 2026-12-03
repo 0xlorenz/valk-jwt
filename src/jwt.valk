@@ -2,6 +2,23 @@ use valk.crypto
 use valk.json
 use valk.time
 
+/// Default maximum accepted compact JWT byte length (16 KiB). Set `Options.max_token_bytes`
+/// to `0` to disable this limit.
++ value DEFAULT_MAX_TOKEN_BYTES (16_384)
+
+/// Default maximum JSON nesting depth enforced when parsing JWT headers, payloads, and JWKS.
++ value DEFAULT_MAX_JSON_DEPTH (32)
+
+/// Default maximum JSON entries (object members + array items) enforced when parsing JWT headers
+/// and payloads.
++ value DEFAULT_MAX_JSON_ENTRIES (1024)
+
+/// Default maximum JWKS HTTP response body size (1 MiB) accepted by `JwksClient`.
++ value DEFAULT_MAX_JWKS_BYTES (1024 * 1024)
+
+/// Minimum RSA modulus size in bits per RFC 7518 section 3.3.
++ value MIN_RSA_BITS (2048)
+
 /// The algorithms this package signs and verifies with.
 ///
 /// The HMAC ones (`hs*`) sign and verify with one secret, through `encode` and `decode`. The
@@ -24,14 +41,76 @@ use valk.time
     eddsa
 }
 
+/// The decoded JOSE header of a JWT.
+///
+/// Standard header parameters (`alg`, `typ`, `kid`, `cty`) are available directly, and `data`
+/// holds the complete header JSON object including any custom parameters.
++ class Header {
+    /// `alg`: the algorithm named by the token header.
+    + alg: String ("")
+    /// `typ`: the token media type (such as `"JWT"`, `"at+jwt"`, or `"dpop+jwt"`), or `""`.
+    + typ: String ("")
+    /// `kid`: the key identifier, or `""` when absent.
+    + kid: String ("")
+    /// `cty`: the content type, or `""` when absent.
+    + cty: String ("")
+    /// Everything in the header JSON object.
+    + data: json.Value (null)
+
+    /// Returns a header parameter by name, or JSON null when absent.
+    + fn get(name: String) json.Value {
+        return this.data.get(name)
+    }
+    /// Returns a header parameter as text, or `""` when absent or not a string.
+    + fn string(name: String) String {
+        return this.data.get(name).string_value() !? ""
+    }
+    /// Returns whether the header contains a parameter with this name.
+    + fn has(name: String) bool {
+        return this.data.has(name)
+    }
+}
+
+/// Zero-copy view of the three base64url segments of a compact JWT/JWS token.
+///
+/// References slices of the original token buffer without allocating.
++ struct TokenView {
+    /// Base64url-encoded header segment.
+    + header: &[u8]
+    /// Base64url-encoded payload segment.
+    + payload: &[u8]
+    /// Base64url-encoded signature segment.
+    + signature: &[u8]
+    /// Contiguous signing input (`header + "." + payload`).
+    + signing_input: &[u8]
+
+    /// Splits `token` into its three dot-separated segments without allocating.
+    ///
+    /// Throws `syntax` when `max_token_bytes > 0` and `token.length > max_token_bytes`, or when
+    /// `token` does not contain exactly three segments separated by two `.` bytes.
+    + static fn parse(token: &[u8], max_token_bytes: uint (DEFAULT_MAX_TOKEN_BYTES)) TokenView !Error {
+        if max_token_bytes > 0 && token.length > max_token_bytes {
+            throw .syntax("Token exceeds the maximum allowed size of " + max_token_bytes + " bytes")
+        }
+        let dots = scan_token_dots(token) !>
+        return TokenView {
+            header: token.view(0, dots.dot1)
+            payload: token.view(dots.dot1 + 1, dots.dot2 - dots.dot1 - 1)
+            signature: token.view(dots.dot2 + 1, token.length - dots.dot2 - 1)
+            signing_input: token.view(0, dots.dot2)
+        }
+    }
+}
+
 /// What a token says.
 ///
 /// The claims the standard names are read into their own fields; `data` holds the whole object,
-/// including whatever else was put in it.
+/// including whatever else was put in it, and `header` holds the decoded JOSE header.
 ///
 /// ```valk
 /// let claims = jwt.decode(token, secret) ! panic("%{E.message}")
 /// println(claims.subject)                       // "sub"
+/// println(claims.header.kid)                    // "kid"
 /// println(claims.data["role"].string)           // a claim of your own
 /// ```
 + class Claims {
@@ -53,6 +132,8 @@ use valk.time
     + issued_at: uint (0)
     /// Everything the token says, the claims above included.
     + data: json.Value
+    /// The decoded JOSE header of the token.
+    + header: Header (.{})
 
     /// Returns a claim by name, json null when it is not there.
     + fn get(name: String) json.Value {
@@ -95,17 +176,149 @@ use valk.time
 /// The algorithm is checked against what the caller expects rather than against what the token
 /// says, which is what keeps a token from choosing how it is verified.
 + class Options {
-    /// The algorithm the token must be signed with.
+    /// The algorithm the token must be signed with (ignored when `algorithms` is set).
     + algorithm: Algorithm (Algorithm.hs256)
-    /// How much clock difference to allow when checking `exp` and `nbf`, in seconds.
+    /// Optional explicit allowlist of algorithms (for safe algorithm migration such as RS256 to
+    /// ES256). Every entry must match the API kind (all HMAC for `decode`, all asymmetric for
+    /// `verify`); mixing kinds or passing an empty list throws `algorithm`.
+    + algorithms: ?Array[Algorithm] (null)
+    /// How much clock difference to allow when checking `exp`, `nbf`, and `max_age_seconds`, in
+    /// seconds.
     + leeway_seconds: uint (0)
-    /// The audience the token must carry, or "" to accept any. When `aud` is a list, the
+    /// The audience the token must carry, or `""` to accept any. When `aud` is a list, the
     /// audience has to be one of its values.
     + audience: String ("")
-    /// The issuer the token must carry, or "" to accept any.
+    /// Optional list of accepted audiences. When non-empty, the token's `aud` must contain at
+    /// least one entry from this list.
+    + audiences: ?Array[String] (null)
+    /// The issuer the token must carry, or `""` to accept any.
     + issuer: String ("")
+    /// Optional list of accepted issuers. When non-empty, `iss` must equal one of these values.
+    + issuers: ?Array[String] (null)
+    /// The subject (`sub`) the token must carry, or `""` to accept any.
+    + subject: String ("")
+    /// Required JOSE header `typ` value (matched ASCII case-insensitively, e.g. `"at+jwt"` or
+    /// `"dpop+jwt"`), or `""` to accept any.
+    + required_type: String ("")
     /// Whether a token without `exp` is refused.
     + require_expiry: bool (false)
+    /// Whether a token without `iat` is refused.
+    + require_issued_at: bool (false)
+    /// Whether a token without `nbf` is refused.
+    + require_not_before: bool (false)
+    /// Maximum allowed token age in seconds based on `iat`, or `0` to disable. When set, `iat`
+    /// is required and tokens whose `iat` is older than `max_age_seconds` (beyond leeway) are
+    /// refused with `expired`, while tokens whose `iat` lies in the future (beyond leeway) are
+    /// refused with `not_yet_valid`.
+    + max_age_seconds: uint (0)
+    /// Optional fixed Unix timestamp in seconds to validate time claims against instead of the
+    /// system clock. Useful for deterministic testing and replay verification.
+    + now_seconds: ?uint (null)
+    /// Maximum accepted compact JWT byte length, or `0` to disable. Defaults to 16 KiB.
+    + max_token_bytes: uint (DEFAULT_MAX_TOKEN_BYTES)
+    /// Whether RSA keys smaller than 2048 bits are permitted. Defaults to `false` (enforcing
+    /// RFC 7518 section 3.3).
+    + allow_weak_rsa_keys: bool (false)
+}
+
+/// Settings for creating an HMAC-signed token with `encode_with`, `encode_of_with`, `encode_in`,
+/// and `encode_into`.
++ class EncodeOptions {
+    /// The HMAC algorithm to sign with (`hs256`, `hs384`, or `hs512`).
+    + algorithm: Algorithm (Algorithm.hs256)
+    /// Lifetime in seconds from `now`. When above 0, sets `exp` and (unless `issued_at` is set)
+    /// `iat`.
+    + expires_in_seconds: uint (0)
+    /// Optional `nbf` offset in seconds from `now`.
+    + not_before_in_seconds: ?uint (null)
+    /// Optional explicit `iat` Unix timestamp in seconds.
+    + issued_at: ?uint (null)
+    /// When `true` and `issued_at` is null, sets `iat` to `now` even if `expires_in_seconds` is 0.
+    + include_issued_at: bool (false)
+    /// Optional JOSE header `kid` (key id).
+    + key_id: String ("")
+    /// JOSE header `typ`. Defaults to `"JWT"`; set to `""` to omit `typ`.
+    + typ: String ("JWT")
+    /// Optional JOSE header `cty` (content type).
+    + cty: String ("")
+    /// Optional extra JOSE header parameters. `alg` is always controlled by `algorithm`.
+    + headers: ?Map[json.Value] (null)
+    /// Optional `iss` claim to set on the payload.
+    + issuer: String ("")
+    /// Optional `sub` claim to set on the payload.
+    + subject: String ("")
+    /// Optional single `aud` claim to set on the payload.
+    + audience: String ("")
+    /// Optional `aud` list to set on the payload (takes precedence over `audience` when non-empty).
+    + audiences: ?Array[String] (null)
+    /// Optional `jti` claim to set on the payload.
+    + id: String ("")
+    /// Optional fixed Unix timestamp in seconds instead of the system clock.
+    + now_seconds: ?uint (null)
+}
+
+/// Settings for creating an asymmetrically signed token with `sign_with`, `sign_of_with`,
+/// `sign_into`, and `sign_of_into`.
++ class SignOptions {
+    /// The asymmetric algorithm to sign with (`rs*`, `ps*`, `es*`, or `eddsa`).
+    + algorithm: Algorithm (Algorithm.rs256)
+    /// Lifetime in seconds from `now`. When above 0, sets `exp` and (unless `issued_at` is set)
+    /// `iat`.
+    + expires_in_seconds: uint (0)
+    /// Optional `nbf` offset in seconds from `now`.
+    + not_before_in_seconds: ?uint (null)
+    /// Optional explicit `iat` Unix timestamp in seconds.
+    + issued_at: ?uint (null)
+    /// When `true` and `issued_at` is null, sets `iat` to `now` even if `expires_in_seconds` is 0.
+    + include_issued_at: bool (false)
+    /// Optional JOSE header `kid` (key id).
+    + key_id: String ("")
+    /// JOSE header `typ`. Defaults to `"JWT"`; set to `""` to omit `typ`.
+    + typ: String ("JWT")
+    /// Optional JOSE header `cty` (content type).
+    + cty: String ("")
+    /// Optional extra JOSE header parameters. `alg` is always controlled by `algorithm`.
+    + headers: ?Map[json.Value] (null)
+    /// Optional `iss` claim to set on the payload.
+    + issuer: String ("")
+    /// Optional `sub` claim to set on the payload.
+    + subject: String ("")
+    /// Optional single `aud` claim to set on the payload.
+    + audience: String ("")
+    /// Optional `aud` list to set on the payload (takes precedence over `audience` when non-empty).
+    + audiences: ?Array[String] (null)
+    /// Optional `jti` claim to set on the payload.
+    + id: String ("")
+    /// Optional fixed Unix timestamp in seconds instead of the system clock.
+    + now_seconds: ?uint (null)
+    /// Whether RSA keys smaller than 2048 bits are permitted. Defaults to `false`.
+    + allow_weak_rsa_keys: bool (false)
+}
+
+struct TokenDots {
+    dot1: uint
+    dot2: uint
+}
+
+// Scans a token byte slice for its exact two '.' separators without allocating.
+fn scan_token_dots(token: local &[u8]) TokenDots !Error {
+    let len = token.length
+    let dot1: uint = 0
+    let dot2: uint = 0
+    let count: uint = 0
+    let i: uint = 0
+    while i < len {
+        if token[i] == '.' {
+            if count == 0 : dot1 = i
+            else if count == 1 : dot2 = i
+            count++
+        }
+        i++
+    }
+    if count != 2 {
+        throw .syntax("A token is three parts separated by dots, this one has " + (count + 1))
+    }
+    return TokenDots { dot1: dot1, dot2: dot2 }
 }
 
 fn now_seconds() uint {
@@ -126,6 +339,23 @@ fn algorithm_name(algorithm: Algorithm) String {
     if algorithm == Algorithm.es512 : return "ES512"
     if algorithm == Algorithm.eddsa : return "EdDSA"
     return "HS256"
+}
+
+// Pre-encoded base64url headers for standard `{"alg":"<ALG>","typ":"JWT"}` tokens.
+fn static_header_b64(algorithm: Algorithm) String {
+    if algorithm == Algorithm.hs384 : return "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9"
+    if algorithm == Algorithm.hs512 : return "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9"
+    if algorithm == Algorithm.rs256 : return "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9"
+    if algorithm == Algorithm.rs384 : return "eyJhbGciOiJSUzM4NCIsInR5cCI6IkpXVCJ9"
+    if algorithm == Algorithm.rs512 : return "eyJhbGciOiJSUzUxMiIsInR5cCI6IkpXVCJ9"
+    if algorithm == Algorithm.ps256 : return "eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXVCJ9"
+    if algorithm == Algorithm.ps384 : return "eyJhbGciOiJQUzM4NCIsInR5cCI6IkpXVCJ9"
+    if algorithm == Algorithm.ps512 : return "eyJhbGciOiJQUzUxMiIsInR5cCI6IkpXVCJ9"
+    if algorithm == Algorithm.es256 : return "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9"
+    if algorithm == Algorithm.es384 : return "eyJhbGciOiJFUzM4NCIsInR5cCI6IkpXVCJ9"
+    if algorithm == Algorithm.es512 : return "eyJhbGciOiJFUzUxMiIsInR5cCI6IkpXVCJ9"
+    if algorithm == Algorithm.eddsa : return "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9"
+    return "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
 }
 
 fn is_hmac(algorithm: Algorithm) bool {
@@ -162,14 +392,63 @@ fn ec_bits(algorithm: Algorithm) uint {
 }
 
 // Whether a key of `key_type` and `bits` can sign or verify with `algorithm`
-fn key_fits(algorithm: Algorithm, key_type: crypto.KeyType, bits: uint) bool {
+fn key_fits(algorithm: Algorithm, key_type: crypto.KeyType, bits: uint, allow_weak_rsa: bool (false)) bool {
     if algorithm == Algorithm.eddsa : return key_type == crypto.KeyType.ed25519
     if is_ecdsa(algorithm) : return key_type == crypto.KeyType.ec && bits == ec_bits(algorithm)
-    return key_type == crypto.KeyType.rsa
+    return key_type == crypto.KeyType.rsa && (allow_weak_rsa || bits >= MIN_RSA_BITS)
 }
 
 fn hash_of(algorithm: Algorithm) crypto.HashAlgorithm {
     if algorithm == Algorithm.hs384 : return crypto.HashAlgorithm.sha384
     if algorithm == Algorithm.hs512 : return crypto.HashAlgorithm.sha512
     return crypto.HashAlgorithm.sha256
+}
+
+fn hmac_digest_size(algorithm: Algorithm) uint {
+    if algorithm == Algorithm.hs384 : return 48
+    if algorithm == Algorithm.hs512 : return 64
+    return 32
+}
+
+// Checks that `options` specifies valid algorithms of the requested kind (`expect_hmac`).
+fn validate_allowed_algorithms(options: Options, expect_hmac: bool) !Error {
+    let list = options.algorithms
+    if isset(list) {
+        if list.length == 0 {
+            throw .algorithm("No allowed algorithms were specified")
+        }
+        each list as alg {
+            if expect_hmac && !is_hmac(alg) {
+                throw .algorithm(algorithm_name(alg) + " tokens are checked with a public key, through verify")
+            }
+            if !expect_hmac && is_hmac(alg) {
+                throw .algorithm(algorithm_name(alg) + " tokens are checked with a secret, through decode")
+            }
+        }
+        return
+    }
+    if expect_hmac && !is_hmac(options.algorithm) {
+        throw .algorithm(algorithm_name(options.algorithm) + " tokens are checked with a public key, through verify")
+    }
+    if !expect_hmac && is_hmac(options.algorithm) {
+        throw .algorithm(algorithm_name(options.algorithm) + " tokens are checked with a secret, through decode")
+    }
+}
+
+// Resolves the token header's `alg` against the caller's `options.algorithms` or `options.algorithm`.
+fn match_allowed_algorithm(named: String, options: Options) Algorithm !Error {
+    let list = options.algorithms
+    if isset(list) {
+        each list as alg {
+            if named == algorithm_name(alg) : return alg
+        }
+        let expected_names = Array[String]{}
+        each list as alg : expected_names.append(algorithm_name(alg))
+        throw .algorithm("This token is signed with '" + named + "' where one of '" + expected_names.join("', '") + "' was expected")
+    }
+    let expected = algorithm_name(options.algorithm)
+    if named != expected {
+        throw .algorithm("This token is signed with '" + named + "' where '" + expected + "' was expected")
+    }
+    return options.algorithm
 }

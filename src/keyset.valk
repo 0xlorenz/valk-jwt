@@ -1,6 +1,9 @@
 use valk.json
 use valk.crypto
 
+// Upper bound on JSON entries parsed from a JWKS document (plenty for 1,000+ JWK objects).
+value JWKS_MAX_JSON_ENTRIES (16_384)
+
 /// Public keys by key id, as an OAuth or OpenID Connect provider publishes them in a JWKS
 /// document, for `verify_with_keys`.
 ///
@@ -10,16 +13,22 @@ use valk.crypto
 /// ```
 + class KeySet {
     - keys: Map[crypto.PublicKey] (.{})
-    // The `alg` a key is limited to, when its JWK names one
+    // The `alg` a key is limited to, when its JWK names one or `add_with_algorithm` was used
     - algorithms: Map[String] (.{})
+
+    /// The number of keys currently in the set.
+    + get length: uint {
+        return this.keys.length
+    }
 
     /// Reads a JWKS document, `{"keys": [...]}`.
     ///
-    /// Keys without a `kid`, keys for encryption (`use` other than `sig`) and keys of a type
-    /// `crypto.PublicKey.from_jwk` does not read are left out, so a document may list more than
-    /// this package uses. Throws `syntax` when the text is not a JWKS document.
+    /// Keys without a `kid`, keys whose `use` is present and not `"sig"`, keys whose `key_ops`
+    /// is present and does not include `"verify"`, and keys of a type `crypto.PublicKey.from_jwk`
+    /// does not read are skipped so a document may list more than this package uses. Throws
+    /// `syntax` when the text is not a valid JWKS document.
     + static fn from_jwks(text: String) KeySet !Error {
-        let document = json.decode(text) ! {
+        let document = json.decode(text, DEFAULT_MAX_JSON_DEPTH, 0, JWKS_MAX_JSON_ENTRIES) ! {
             throw .syntax("The key set is not valid JSON")
         }
         let list = document.get_array("keys") ! {
@@ -27,10 +36,28 @@ use valk.crypto
         }
         let set = KeySet {}
         each list as item {
+            if !item.is_object : continue
             let id = item.get("kid").string_value() !? ""
             if id.length == 0 : continue
-            let usage = item.get("use").string_value() !? "sig"
-            if usage != "sig" : continue
+            // RFC 7517 section 4.2: if `use` is present, it must be `"sig"`
+            if item.has("use") {
+                let usage = item.get("use").string_value() ! continue
+                if usage != "sig" : continue
+            }
+            // RFC 7517 section 4.3: if `key_ops` is present, it must be an array containing `"verify"`
+            if item.has("key_ops") {
+                let ops = item.get("key_ops")
+                if !ops.is_array : continue
+                let can_verify = false
+                each ops.array as op {
+                    let op_name = op.string_value() !? ""
+                    if op_name == "verify" {
+                        can_verify = true
+                        break
+                    }
+                }
+                if !can_verify : continue
+            }
             let key = crypto.PublicKey.from_jwk(item.encode()) ! continue
             set.keys.set(id, key)
             let algorithm = item.get("alg").string_value() !? ""
@@ -39,15 +66,45 @@ use valk.crypto
         return set
     }
 
-    /// Adds `key` under `key_id`, replacing a key with that id.
+    /// Adds `key` under `key_id`, replacing a key with that id (without algorithm pinning).
     + fn add(key_id: String, key: crypto.PublicKey) {
         this.keys.set(key_id, key)
         this.algorithms.remove(key_id)
     }
 
+    /// Adds `key` under `key_id` and pins it to `algorithm`, like a JWK with an `alg` field.
+    + fn add_with_algorithm(key_id: String, key: crypto.PublicKey, algorithm: Algorithm) {
+        this.keys.set(key_id, key)
+        this.algorithms.set(key_id, algorithm_name(algorithm))
+    }
+
     /// Returns the key with id `key_id`, or null.
     + fn get(key_id: String) ?crypto.PublicKey {
         return this.keys.get(key_id) !? null
+    }
+
+    /// Returns the pinned algorithm name for `key_id` (e.g. `"RS256"`), or null if unrestricted.
+    + fn algorithm_of(key_id: String) ?String {
+        return this.algorithms.get(key_id) !? null
+    }
+
+    /// Returns whether the set holds a key with id `key_id`.
+    + fn has(key_id: String) bool {
+        return this.keys.has(key_id)
+    }
+
+    /// Removes the key with id `key_id`. Returns `true` if a key was removed, `false` otherwise.
+    + fn remove(key_id: String) bool {
+        if !this.keys.has(key_id) : return false
+        this.keys.remove(key_id)
+        this.algorithms.remove(key_id)
+        return true
+    }
+
+    /// Removes all keys from the set.
+    + fn clear() {
+        this.keys.clear()
+        this.algorithms.clear()
     }
 
     /// Returns the ids of the keys in the set.
@@ -59,23 +116,45 @@ use valk.crypto
 /// Checks a token with the key its `kid` names in `keys`, as `verify` checks it with one key.
 ///
 /// Throws `key` when the token has no `kid` or the set has no key with it, and `algorithm`
-/// when the key's JWK is limited to another algorithm than `options.algorithm`.
+/// when the key's JWK (or `add_with_algorithm`) is limited to another algorithm.
 + fn verify_with_keys(token: String, keys: KeySet, options: Options) Claims !Error {
-    let id = token_key_id(token) !>
+    return verify_bytes_with_keys(token, keys, options) !>
+}
+
+/// Checks a token from raw bytes with the key its `kid` names in `keys`.
++ fn verify_bytes_with_keys(token: local &[u8], keys: KeySet, options: Options) Claims !Error {
+    validate_allowed_algorithms(options, false) !>
+    let parsed = parse_header_for_options(token, options) !>
+    let id = parsed.header.kid
+    if id.length == 0 : throw .key("This token names no key ('kid')")
     let key = keys.get(id) ?! throw .key("No key with id '" + id + "' in the key set")
     let limited = keys.algorithms.get(id) !? ""
-    let expected = algorithm_name(options.algorithm)
+    let expected = algorithm_name(parsed.algorithm)
     if limited.length > 0 && limited != expected {
         throw .algorithm("Key '" + id + "' is for " + limited + ", not for " + expected)
     }
-    return verify(token, key, options) !>
+    verify_asymmetric_signature(token, parsed, key, options) !>
+    return accept_claims(token, parsed, options) !>
 }
 
-// The `kid` in the header of `token`; throws `key` when it names none
-fn token_key_id(token: String) String !Error {
-    let header_text = token.split(".").get(0) !? ""
-    let header = read_object(header_text, "The header of this token is") !>
-    let id = header.get("kid").string_value() !? ""
+/// Checks a token with the key its `kid` names in `keys` and decodes directly into `T`.
++ fn verify_with_keys_to[T](token: String, keys: KeySet, options: Options) T !Error {
+    return verify_bytes_with_keys_to[T](token, keys, options) !>
+}
+
+/// Checks a token from raw bytes with the key its `kid` names in `keys` and decodes directly
+/// into `T`.
++ fn verify_bytes_with_keys_to[T](token: local &[u8], keys: KeySet, options: Options) T !Error {
+    validate_allowed_algorithms(options, false) !>
+    let parsed = parse_header_for_options(token, options) !>
+    let id = parsed.header.kid
     if id.length == 0 : throw .key("This token names no key ('kid')")
-    return id
+    let key = keys.get(id) ?! throw .key("No key with id '" + id + "' in the key set")
+    let limited = keys.algorithms.get(id) !? ""
+    let expected = algorithm_name(parsed.algorithm)
+    if limited.length > 0 && limited != expected {
+        throw .algorithm("Key '" + id + "' is for " + limited + ", not for " + expected)
+    }
+    verify_asymmetric_signature(token, parsed, key, options) !>
+    return accept_to[T](token, parsed, options) !>
 }

@@ -1,0 +1,251 @@
+use valk.crypto
+use valk.json
+use valk.io
+
+/// Reusable high-throughput HMAC JWT signer that precomputes the HMAC key schedule and
+/// base64url header once and reuses internal scratch buffers across calls.
+///
+/// Use `HmacSigner` on hot paths (such as issuing many tokens with the same secret) instead of
+/// `jwt.encode`. Not shared across threads; create one per thread/worker.
++ class HmacSigner {
+    - algorithm: Algorithm
+    - mac: crypto.Hmac
+    - key_id: String
+    - typ: String
+    - default_header_b64: String
+    - payload_buf: ByteBuffer
+    - token_buf: ByteBuffer
+
+    /// Creates a reusable signer for `secret` and HMAC `algorithm`.
+    ///
+    /// Throws `algorithm` for a non-HMAC algorithm and `key` for an empty secret.
+    + static fn new(secret: local &[u8], algorithm: Algorithm (Algorithm.hs256), key_id: String (""), typ: String ("JWT")) HmacSigner !Error {
+        if !is_hmac(algorithm) {
+            throw .algorithm(algorithm_name(algorithm) + " signs with a private key, through sign")
+        }
+        if secret.length == 0 : throw .key("The secret to sign with is empty")
+        let build = BuildConfig {
+            algorithm: algorithm
+            key_id: key_id
+            typ: typ
+        }
+        return HmacSigner {
+            algorithm: algorithm
+            mac: crypto.Hmac.new(hash_of(algorithm), secret)
+            key_id: key_id
+            typ: typ
+            default_header_b64: encode_header_b64(build)
+            payload_buf: ByteBuffer.new(256)
+            token_buf: ByteBuffer.new(512)
+        }
+    }
+
+    /// Signs `claims` into a compact JWT using the precomputed key schedule and default header.
+    + fn encode(claims: json.Value, expires_in_seconds: uint (0)) String !Error {
+        let build = BuildConfig {
+            algorithm: this.algorithm
+            expires_in_seconds: expires_in_seconds
+            key_id: this.key_id
+            typ: this.typ
+        }
+        this.build_token_value(claims, build, true) !>
+        return this.token_buf.to_string()
+    }
+
+    /// Signs a class or struct of your own into a compact JWT using the precomputed key schedule.
+    + fn encode_of(claims: $T, expires_in_seconds: uint (0)) String !Error {
+        let build = BuildConfig {
+            algorithm: this.algorithm
+            expires_in_seconds: expires_in_seconds
+            key_id: this.key_id
+            typ: this.typ
+        }
+        if expires_in_seconds == 0 {
+            this.payload_buf.clear()
+            json.encode_into(claims, this.payload_buf) ! {}
+            if this.payload_buf.length == 0 || this.payload_buf[0] != '{' {
+                throw .claim("The claims of a token must be a JSON object")
+            }
+            this.token_buf.clear()
+            this.token_buf.write(this.default_header_b64)
+            this.token_buf.write_byte('.')
+            base64url_append(this.token_buf, this.payload_buf)
+            this.append_precomputed_mac()
+            return this.token_buf.to_string()
+        }
+        return this.encode(json.from(claims), expires_in_seconds) !>
+    }
+
+    /// Signs `claims` with per-token `EncodeOptions` (whose `algorithm` must match this signer's
+    /// algorithm).
+    + fn encode_with(claims: json.Value, options: EncodeOptions (.{})) String !Error {
+        if options.algorithm != this.algorithm {
+            throw .algorithm("This HmacSigner is configured for " + algorithm_name(this.algorithm) + ", not " + algorithm_name(options.algorithm))
+        }
+        let build = options_to_build(options)
+        if build.key_id.length == 0 && this.key_id.length > 0 : build.key_id = this.key_id
+        let use_default_header = !isset(build.headers) && build.cty.length == 0 && build.key_id == this.key_id && build.typ == this.typ
+        this.build_token_value(claims, build, use_default_header) !>
+        return this.token_buf.to_string()
+    }
+
+    /// Signs `claims` directly into caller-provided `out` and returns the number of bytes written.
+    ///
+    /// Throws `syntax` when `out` is too small for the token.
+    + fn encode_in(claims: json.Value, out: local mut &[u8], expires_in_seconds: uint (0)) uint !Error {
+        let build = BuildConfig {
+            algorithm: this.algorithm
+            expires_in_seconds: expires_in_seconds
+            key_id: this.key_id
+            typ: this.typ
+        }
+        write_payload_json_value(claims, build, this.payload_buf) !>
+        let header_b64 = this.default_header_b64
+        let payload_b64_len = base64url_encoded_size(this.payload_buf.length)
+        let sig_b64_len = base64url_encoded_size(hmac_digest_size(this.algorithm))
+        let total = header_b64.bytes + 1 + payload_b64_len + 1 + sig_b64_len
+        if out.length < total {
+            throw .syntax("Output buffer is too small for this token (" + out.length + " < " + total + ")")
+        }
+        let pos: uint = 0
+        let i: uint = 0
+        while i < header_b64.bytes {
+            out[pos++] = header_b64[i++]
+        }
+        out[pos++] = '.'
+        pos += base64url_encode_in(this.payload_buf, out.view(pos, payload_b64_len))
+        let signing_len = pos
+        let raw_mac: [u8 x 64] = @undefined
+        let mac_len = this.sign_raw_in(out.view(0, signing_len), &raw_mac)
+        out[pos++] = '.'
+        pos += base64url_encode_in(&raw_mac[0 .. mac_len], out.view(pos, sig_b64_len))
+        return pos
+    }
+
+    /// Signs `claims` and writes the resulting compact JWT to `out`, returning bytes written.
+    + fn encode_into(claims: json.Value, out: io.Writer, expires_in_seconds: uint (0)) uint !StreamError {
+        let build = BuildConfig {
+            algorithm: this.algorithm
+            expires_in_seconds: expires_in_seconds
+            key_id: this.key_id
+            typ: this.typ
+        }
+        this.build_token_value(claims, build, true) ! throw .jwt(E)
+        io.write_all(out, this.token_buf) ! throw .io(E)
+        return this.token_buf.length
+    }
+
+    /// Computes the raw HMAC digest of `signing_input` into `out` using the precomputed key
+    /// schedule and returns the digest size in bytes.
+    + fn sign_raw_in(signing_input: local &[u8], out: local mut &[u8]) uint {
+        let size = hmac_digest_size(this.algorithm)
+        if out.length < size {
+            panic("HmacSigner.sign_raw_in: output buffer too small (" + out.length + " < " + size + ")")
+        }
+        this.mac.reset()
+        this.mac.update(signing_input)
+        return this.mac.finish(out)
+    }
+
+    fn build_token_value(claims: json.Value, build: BuildConfig, use_default_header: bool) !Error {
+        write_payload_json_value(claims, build, this.payload_buf) !>
+        let header_b64 = use_default_header ? this.default_header_b64 : encode_header_b64(build)
+        this.token_buf.clear()
+        this.token_buf.write(header_b64)
+        this.token_buf.write_byte('.')
+        base64url_append(this.token_buf, this.payload_buf)
+        this.append_precomputed_mac()
+    }
+
+    fn append_precomputed_mac() {
+        let raw_mac: [u8 x 64] = @undefined
+        let mac_len = this.sign_raw_in(this.token_buf, &raw_mac)
+        this.token_buf.write_byte('.')
+        base64url_append(this.token_buf, &raw_mac[0 .. mac_len])
+    }
+}
+
+/// Reusable high-throughput HMAC JWT verifier that precomputes the HMAC key schedule once and
+/// reuses an internal scratch buffer across verifications.
+///
+/// Not shared across threads; create one per thread/worker.
++ class HmacVerifier {
+    - primary_algorithm: Algorithm
+    - mac: crypto.Hmac
+    - secret: String
+    - options: Options
+    - scratch: ByteBuffer
+
+    /// Creates a reusable verifier for `secret` and default `options`.
+    ///
+    /// Throws `algorithm` when `options` selects a non-HMAC algorithm (or an empty allowlist),
+    /// and `key` when `secret` is empty.
+    + static fn new(secret: local &[u8], options: Options (.{})) HmacVerifier !Error {
+        validate_allowed_algorithms(options, true) !>
+        if secret.length == 0 : throw .key("The secret is empty")
+        let primary = options.algorithm
+        let list = options.algorithms
+        if isset(list) && list.length > 0 {
+            primary = list.get(0) !? options.algorithm
+        }
+        return HmacVerifier {
+            primary_algorithm: primary
+            mac: crypto.Hmac.new(hash_of(primary), secret)
+            secret: secret.to_string()
+            options: options
+            scratch: ByteBuffer.new(256)
+        }
+    }
+
+    /// Verifies `token` with the verifier's configured `options` and returns `Claims`.
+    + fn decode(token: local &[u8]) Claims !Error {
+        return this.decode_with(token, this.options) !>
+    }
+
+    /// Verifies `token` with the verifier's configured `options` and decodes directly into `T`.
+    + fn decode_to[T](token: local &[u8]) T !Error {
+        return this.decode_to_with[T](token, this.options) !>
+    }
+
+    /// Verifies `token` with per-call `options` and returns `Claims`.
+    + fn decode_with(token: local &[u8], options: Options) Claims !Error {
+        validate_allowed_algorithms(options, true) !>
+        let parsed = parse_header_for_options(token, options, this.scratch) !>
+        this.verify_parsed_signature(token, parsed) !>
+        return accept_claims(token, parsed, options, this.scratch) !>
+    }
+
+    /// Verifies `token` with per-call `options` and decodes directly into `T`.
+    + fn decode_to_with[T](token: local &[u8], options: Options) T !Error {
+        validate_allowed_algorithms(options, true) !>
+        let parsed = parse_header_for_options(token, options, this.scratch) !>
+        this.verify_parsed_signature(token, parsed) !>
+        return accept_to[T](token, parsed, options, this.scratch) !>
+    }
+
+    /// Checks a raw `signature` against `signing_input` in constant time using the precomputed
+    /// primary HMAC key schedule without allocating.
+    + fn verify_raw(signing_input: local &[u8], signature: local &[u8]) bool {
+        let expected: [u8 x 64] = @undefined
+        this.mac.reset()
+        this.mac.update(signing_input)
+        let size = this.mac.finish(&expected)
+        return crypto.constant_time_equals(&expected[0 .. size], signature)
+    }
+
+    fn verify_parsed_signature(token: local &[u8], parsed: ParsedHeader) !Error {
+        let sig_slice = token.view(parsed.dot2 + 1, token.length - parsed.dot2 - 1)
+        let sig_buf: [u8 x 64] = @undefined
+        let sig_len = decode_hmac_signature(sig_slice, &sig_buf) !>
+        let signing_input = token.view(0, parsed.dot2)
+        if parsed.algorithm == this.primary_algorithm {
+            if !this.verify_raw(signing_input, &sig_buf[0 .. sig_len]) {
+                throw .signature("The signature of this token does not belong to it")
+            }
+            return
+        }
+        if !crypto.Hmac.verify(signing_input, &sig_buf[0 .. sig_len], hash_of(parsed.algorithm), this.secret) {
+            throw .signature("The signature of this token does not belong to it")
+        }
+    }
+}

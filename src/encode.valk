@@ -1,5 +1,6 @@
 use valk.json
 use valk.crypto
+use valk.io
 
 /// Signs claims into a token.
 ///
@@ -7,85 +8,26 @@ use valk.crypto
 /// token without `exp` is valid until the secret changes.
 ///
 /// ```valk
-/// let claims = json.new_object()
-/// let token = jwt.encode(json.from(.{ "sub" => "user-1" }), secret, jwt.Algorithm.hs256, 3600)
+/// let token = jwt.encode(json.from(Map[String]{ "sub" => "user-1" }), secret, jwt.Algorithm.hs256, 3600)
 /// ```
 ///
 /// `key_id` becomes the header's `kid`, so a server that rotates its secrets can tell which one
 /// signed the token; see `SecretSet`.
 ///
 /// Only the HMAC algorithms sign with a secret: another algorithm panics, those sign with a
-/// private key through `sign`. An empty secret, or claims that are not a JSON object, panic as
-/// well.
+/// private key through `sign`. An empty secret, claims that are not a JSON object, or an
+/// overflowing expiry timestamp panic as well. Use `encode_with` for a fallible version returning
+/// `String !Error`.
 + fn encode(claims: json.Value, secret: String, algorithm: Algorithm (Algorithm.hs256), expires_in_seconds: uint (0), key_id: String ("")) String {
     if !is_hmac(algorithm) : panic(algorithm_name(algorithm) + " signs with a private key, through jwt.sign")
     // Anyone can sign with an empty secret, and decode refuses it
     if secret.length == 0 : panic("The secret to sign with is empty")
-    let input = signing_input(claims, algorithm, expires_in_seconds, key_id)
-    let signature = crypto.Hmac.sign(input, hash_of(algorithm), secret)
-    return input + "." + base64url_encode(signature)
-}
-
-/// Signs claims into a token with a private key, for the RSA, ECDSA and EdDSA algorithms.
-///
-/// `key_id` becomes the header's `kid`, so a verifier that holds several keys, such as a
-/// `KeySet`, can tell which one to use. Throws `algorithm` for an HMAC algorithm, which
-/// `encode` signs with a secret, and `key` when the key does not fit the algorithm, such as an
-/// EC key for RS256 or a P-384 key for ES256. Claims that are not a JSON object panic.
-///
-/// ```valk
-/// let key = crypto.PrivateKey.from_pem(pem) ! panic("not a key")
-/// let token = jwt.sign(json.from(Map[String]{ "sub" => "user-1" }), key, jwt.Algorithm.es256, 3600, "key-2024") ! panic("%{E.message}")
-/// ```
-+ fn sign(claims: json.Value, key: crypto.PrivateKey, algorithm: Algorithm, expires_in_seconds: uint (0), key_id: String ("")) String !Error {
-    if is_hmac(algorithm) {
-        throw .algorithm(algorithm_name(algorithm) + " signs with a secret, through encode")
+    let opts = EncodeOptions {
+        algorithm: algorithm
+        expires_in_seconds: expires_in_seconds
+        key_id: key_id
     }
-    if !key_fits(algorithm, key.key_type(), key.bits()) {
-        throw .key("This key cannot sign with " + algorithm_name(algorithm))
-    }
-    let input = signing_input(claims, algorithm, expires_in_seconds, key_id)
-    let signature = key.sign(input, signature_algorithm(algorithm)) ! {
-        throw .key("Signing with " + algorithm_name(algorithm) + " failed")
-    }
-    // JWS writes ECDSA signatures as r and s side by side, not in DER
-    if is_ecdsa(algorithm) {
-        signature = crypto.ecdsa_signature_to_raw(signature, ec_curve(algorithm)) ! {
-            throw .key("Signing with " + algorithm_name(algorithm) + " failed")
-        }
-    }
-    return input + "." + base64url_encode(signature)
-}
-
-/// Signs a class or struct of your own into a token with a private key; see `sign`.
-+ fn sign_of(claims: $T, key: crypto.PrivateKey, algorithm: Algorithm, expires_in_seconds: uint (0), key_id: String ("")) String !Error {
-    return sign(json.from(claims), key, algorithm, expires_in_seconds, key_id) !>
-}
-
-// The header and the claims, encoded and joined: what the signature covers
-fn signing_input(claims: json.Value, algorithm: Algorithm, expires_in_seconds: uint, key_id: String) String {
-    if !claims.is_object : panic("The claims of a token must be a JSON object")
-    let payload = claims
-    if expires_in_seconds > 0 {
-        // A copy, so the caller's claims do not gain `iat` and `exp`
-        let copy = json.new_object()
-        match claims {
-            Map[json.Value] as object => each object as value, name : copy.set(name, value)
-            default => {}
-        }
-        let now = now_seconds()
-        copy.set("iat", json.new_int(now.to(int)))
-        copy.set("exp", json.new_int((now + expires_in_seconds).to(int)))
-        payload = copy
-    }
-
-    let header = json.new_object()
-    let header_value: json.Value = header
-    header_value = header_value.set("alg", json.new_string(algorithm_name(algorithm)))
-    header_value = header_value.set("typ", json.new_string("JWT"))
-    if key_id.length > 0 : header_value = header_value.set("kid", json.new_string(key_id))
-
-    return base64url_encode(header_value.encode()) + "." + base64url_encode(payload.encode())
+    return encode_with(claims, secret, opts) ! panic(E.message)
 }
 
 /// Signs a class or struct of your own into a token, as `json.from` would write it.
@@ -99,5 +41,417 @@ fn signing_input(claims: json.Value, algorithm: Algorithm, expires_in_seconds: u
 /// let token = jwt.encode_of(Session { sub: "user-1", role: "admin" }, secret, jwt.Algorithm.hs256, 3600)
 /// ```
 + fn encode_of(claims: $T, secret: String, algorithm: Algorithm (Algorithm.hs256), expires_in_seconds: uint (0), key_id: String ("")) String {
-    return encode(json.from(claims), secret, algorithm, expires_in_seconds, key_id)
+    if !is_hmac(algorithm) : panic(algorithm_name(algorithm) + " signs with a private key, through jwt.sign")
+    if secret.length == 0 : panic("The secret to sign with is empty")
+    let opts = EncodeOptions {
+        algorithm: algorithm
+        expires_in_seconds: expires_in_seconds
+        key_id: key_id
+    }
+    return encode_of_with(claims, secret, opts) ! panic(E.message)
+}
+
+/// Signs claims into a token with an HMAC secret and full `EncodeOptions`, returning `Error`
+/// instead of panicking on invalid inputs.
+///
+/// Throws `algorithm` for a non-HMAC algorithm, `key` for an empty secret, and `claim` when
+/// `claims` is not a JSON object or a timestamp overflows.
++ fn encode_with(claims: json.Value, secret: local &[u8], options: EncodeOptions (.{})) String !Error {
+    if !is_hmac(options.algorithm) {
+        throw .algorithm(algorithm_name(options.algorithm) + " signs with a private key, through sign")
+    }
+    if secret.length == 0 : throw .key("The secret to sign with is empty")
+    let token_buf = ByteBuffer.new(256)
+    let payload_buf = ByteBuffer.new(128)
+    write_signing_input_value(claims, options_to_build(options), payload_buf, token_buf) !>
+    append_hmac_signature(token_buf, options.algorithm, secret)
+    return token_buf.to_string()
+}
+
+/// Signs a class or struct of your own into a token with an HMAC secret and `EncodeOptions`.
++ fn encode_of_with(claims: $T, secret: local &[u8], options: EncodeOptions (.{})) String !Error {
+    if !is_hmac(options.algorithm) {
+        throw .algorithm(algorithm_name(options.algorithm) + " signs with a private key, through sign")
+    }
+    if secret.length == 0 : throw .key("The secret to sign with is empty")
+    let token_buf = ByteBuffer.new(256)
+    let payload_buf = ByteBuffer.new(128)
+    let build = options_to_build(options)
+    if !build.has_claim_overrides() {
+        write_signing_input_typed(claims, build, payload_buf, token_buf) !>
+    } else {
+        write_signing_input_value(json.from(claims), build, payload_buf, token_buf) !>
+    }
+    append_hmac_signature(token_buf, options.algorithm, secret)
+    return token_buf.to_string()
+}
+
+/// Signs claims into an HMAC token directly into caller-provided `out` and returns bytes written.
+///
+/// Throws `syntax` when `out` is too small to hold the encoded token, `algorithm` for a non-HMAC
+/// algorithm, `key` for an empty secret, and `claim` for non-object claims or overflowing timestamps.
++ fn encode_in(claims: json.Value, secret: local &[u8], out: local mut &[u8], options: EncodeOptions (.{})) uint !Error {
+    if !is_hmac(options.algorithm) {
+        throw .algorithm(algorithm_name(options.algorithm) + " signs with a private key, through sign")
+    }
+    if secret.length == 0 : throw .key("The secret to sign with is empty")
+    let payload_buf = ByteBuffer.new(128)
+    let build = options_to_build(options)
+    write_payload_json_value(claims, build, payload_buf) !>
+    let header_b64 = encode_header_b64(build)
+    let payload_b64_len = base64url_encoded_size(payload_buf.length)
+    let sig_b64_len = base64url_encoded_size(hmac_digest_size(options.algorithm))
+    let total = header_b64.bytes + 1 + payload_b64_len + 1 + sig_b64_len
+    if out.length < total {
+        throw .syntax("Output buffer is too small for this token (" + out.length + " < " + total + ")")
+    }
+    // Write header.payload directly into `out`
+    let pos: uint = 0
+    let i: uint = 0
+    while i < header_b64.bytes {
+        out[pos++] = header_b64[i++]
+    }
+    out[pos++] = '.'
+    pos += base64url_encode_in(payload_buf, out.view(pos, payload_b64_len))
+    let signing_len = pos
+    // Compute HMAC directly over `out[0 .. signing_len]` into a stack buffer
+    let raw_mac: [u8 x 64] = @undefined
+    let mac_len = crypto.Hmac.sign_in(out.view(0, signing_len), hash_of(options.algorithm), secret, &raw_mac)
+    out[pos++] = '.'
+    pos += base64url_encode_in(&raw_mac[0 .. mac_len], out.view(pos, sig_b64_len))
+    return pos
+}
+
+/// Signs claims into an HMAC token and writes it to `out`, returning the bytes written.
++ fn encode_into(claims: json.Value, secret: local &[u8], out: io.Writer, options: EncodeOptions (.{})) uint !StreamError {
+    let token_buf = ByteBuffer.new(256)
+    let payload_buf = ByteBuffer.new(128)
+    if !is_hmac(options.algorithm) {
+        throw .jwt(.algorithm(algorithm_name(options.algorithm) + " signs with a private key, through sign"))
+    }
+    if secret.length == 0 : throw .jwt(.key("The secret to sign with is empty"))
+    write_signing_input_value(claims, options_to_build(options), payload_buf, token_buf) ! throw .jwt(E)
+    append_hmac_signature(token_buf, options.algorithm, secret)
+    io.write_all(out, token_buf) ! throw .io(E)
+    return token_buf.length
+}
+
+/// Signs a class or struct of your own into an HMAC token and writes it to `out`.
++ fn encode_of_into(claims: $T, secret: local &[u8], out: io.Writer, options: EncodeOptions (.{})) uint !StreamError {
+    if !is_hmac(options.algorithm) {
+        throw .jwt(.algorithm(algorithm_name(options.algorithm) + " signs with a private key, through sign"))
+    }
+    if secret.length == 0 : throw .jwt(.key("The secret to sign with is empty"))
+    let token_buf = ByteBuffer.new(256)
+    let payload_buf = ByteBuffer.new(128)
+    let build = options_to_build(options)
+    if !build.has_claim_overrides() {
+        write_signing_input_typed(claims, build, payload_buf, token_buf) ! throw .jwt(E)
+    } else {
+        write_signing_input_value(json.from(claims), build, payload_buf, token_buf) ! throw .jwt(E)
+    }
+    append_hmac_signature(token_buf, options.algorithm, secret)
+    io.write_all(out, token_buf) ! throw .io(E)
+    return token_buf.length
+}
+
+/// Signs claims into a token with a private key, for the RSA, ECDSA and EdDSA algorithms.
+///
+/// `key_id` becomes the header's `kid`, so a verifier that holds several keys, such as a
+/// `KeySet`, can tell which one to use. Throws `algorithm` for an HMAC algorithm, which
+/// `encode` signs with a secret, `key` when the key does not fit the algorithm (including RSA
+/// keys smaller than 2048 bits), and `claim` when `claims` is not a JSON object or the expiry
+/// overflows.
+///
+/// ```valk
+/// let key = crypto.PrivateKey.from_pem(pem) ! panic("not a key")
+/// let token = jwt.sign(json.from(Map[String]{ "sub" => "user-1" }), key, jwt.Algorithm.es256, 3600, "key-2024") ! panic("%{E.message}")
+/// ```
++ fn sign(claims: json.Value, key: crypto.PrivateKey, algorithm: Algorithm, expires_in_seconds: uint (0), key_id: String ("")) String !Error {
+    let opts = SignOptions {
+        algorithm: algorithm
+        expires_in_seconds: expires_in_seconds
+        key_id: key_id
+    }
+    return sign_with(claims, key, opts) !>
+}
+
+/// Signs a class or struct of your own into a token with a private key; see `sign`.
++ fn sign_of(claims: $T, key: crypto.PrivateKey, algorithm: Algorithm, expires_in_seconds: uint (0), key_id: String ("")) String !Error {
+    let opts = SignOptions {
+        algorithm: algorithm
+        expires_in_seconds: expires_in_seconds
+        key_id: key_id
+    }
+    return sign_of_with(claims, key, opts) !>
+}
+
+/// Signs claims into a token with a private key and full `SignOptions`.
++ fn sign_with(claims: json.Value, key: crypto.PrivateKey, options: SignOptions (.{})) String !Error {
+    let token_buf = ByteBuffer.new(512)
+    sign_value_into_buf(claims, key, options, token_buf) !>
+    return token_buf.to_string()
+}
+
+/// Signs a class or struct of your own into a token with a private key and full `SignOptions`.
++ fn sign_of_with(claims: $T, key: crypto.PrivateKey, options: SignOptions (.{})) String !Error {
+    let token_buf = ByteBuffer.new(512)
+    sign_typed_into_buf(claims, key, options, token_buf) !>
+    return token_buf.to_string()
+}
+
+/// Signs claims with a private key and writes the resulting compact JWT to `out`.
++ fn sign_into(claims: json.Value, key: crypto.PrivateKey, out: io.Writer, options: SignOptions (.{})) uint !StreamError {
+    let token_buf = ByteBuffer.new(512)
+    sign_value_into_buf(claims, key, options, token_buf) ! throw .jwt(E)
+    io.write_all(out, token_buf) ! throw .io(E)
+    return token_buf.length
+}
+
+/// Signs a class or struct of your own with a private key and writes the resulting compact JWT to `out`.
++ fn sign_of_into(claims: $T, key: crypto.PrivateKey, out: io.Writer, options: SignOptions (.{})) uint !StreamError {
+    let token_buf = ByteBuffer.new(512)
+    sign_typed_into_buf(claims, key, options, token_buf) ! throw .jwt(E)
+    io.write_all(out, token_buf) ! throw .io(E)
+    return token_buf.length
+}
+
+// Internal unified build configuration shared by EncodeOptions and SignOptions
+class BuildConfig {
+    algorithm: Algorithm
+    expires_in_seconds: uint (0)
+    not_before_in_seconds: ?uint (null)
+    issued_at: ?uint (null)
+    include_issued_at: bool (false)
+    key_id: String ("")
+    typ: String ("JWT")
+    cty: String ("")
+    headers: ?Map[json.Value] (null)
+    issuer: String ("")
+    subject: String ("")
+    audience: String ("")
+    audiences: ?Array[String] (null)
+    id: String ("")
+    now_seconds: ?uint (null)
+
+    fn has_claim_overrides() bool {
+        if this.expires_in_seconds > 0 : return true
+        if isset(this.not_before_in_seconds) : return true
+        if isset(this.issued_at) : return true
+        if this.include_issued_at : return true
+        if this.issuer.length > 0 : return true
+        if this.subject.length > 0 : return true
+        if this.audience.length > 0 : return true
+        let auds = this.audiences
+        if isset(auds) && auds.length > 0 : return true
+        if this.id.length > 0 : return true
+        return false
+    }
+}
+
+fn options_to_build(options: EncodeOptions) BuildConfig {
+    return BuildConfig {
+        algorithm: options.algorithm
+        expires_in_seconds: options.expires_in_seconds
+        not_before_in_seconds: options.not_before_in_seconds
+        issued_at: options.issued_at
+        include_issued_at: options.include_issued_at
+        key_id: options.key_id
+        typ: options.typ
+        cty: options.cty
+        headers: options.headers
+        issuer: options.issuer
+        subject: options.subject
+        audience: options.audience
+        audiences: options.audiences
+        id: options.id
+        now_seconds: options.now_seconds
+    }
+}
+
+fn sign_options_to_build(options: SignOptions) BuildConfig {
+    return BuildConfig {
+        algorithm: options.algorithm
+        expires_in_seconds: options.expires_in_seconds
+        not_before_in_seconds: options.not_before_in_seconds
+        issued_at: options.issued_at
+        include_issued_at: options.include_issued_at
+        key_id: options.key_id
+        typ: options.typ
+        cty: options.cty
+        headers: options.headers
+        issuer: options.issuer
+        subject: options.subject
+        audience: options.audience
+        audiences: options.audiences
+        id: options.id
+        now_seconds: options.now_seconds
+    }
+}
+
+fn sign_value_into_buf(claims: json.Value, key: crypto.PrivateKey, options: SignOptions, token_buf: ByteBuffer) !Error {
+    if is_hmac(options.algorithm) {
+        throw .algorithm(algorithm_name(options.algorithm) + " signs with a secret, through encode")
+    }
+    if !key_fits(options.algorithm, key.key_type(), key.bits(), options.allow_weak_rsa_keys) {
+        throw .key("This key cannot sign with " + algorithm_name(options.algorithm))
+    }
+    let payload_buf = ByteBuffer.new(128)
+    write_signing_input_value(claims, sign_options_to_build(options), payload_buf, token_buf) !>
+    append_asymmetric_signature(token_buf, key, options.algorithm) !>
+}
+
+fn sign_typed_into_buf(claims: $T, key: crypto.PrivateKey, options: SignOptions, token_buf: ByteBuffer) !Error {
+    if is_hmac(options.algorithm) {
+        throw .algorithm(algorithm_name(options.algorithm) + " signs with a secret, through encode")
+    }
+    if !key_fits(options.algorithm, key.key_type(), key.bits(), options.allow_weak_rsa_keys) {
+        throw .key("This key cannot sign with " + algorithm_name(options.algorithm))
+    }
+    let payload_buf = ByteBuffer.new(128)
+    let build = sign_options_to_build(options)
+    if !build.has_claim_overrides() {
+        write_signing_input_typed(claims, build, payload_buf, token_buf) !>
+    } else {
+        write_signing_input_value(json.from(claims), build, payload_buf, token_buf) !>
+    }
+    append_asymmetric_signature(token_buf, key, options.algorithm) !>
+}
+
+fn append_hmac_signature(token_buf: ByteBuffer, algorithm: Algorithm, secret: local &[u8]) {
+    let raw_mac: [u8 x 64] = @undefined
+    let mac_len = crypto.Hmac.sign_in(token_buf, hash_of(algorithm), secret, &raw_mac)
+    token_buf.write_byte('.')
+    base64url_append(token_buf, &raw_mac[0 .. mac_len])
+}
+
+fn append_asymmetric_signature(token_buf: ByteBuffer, key: crypto.PrivateKey, algorithm: Algorithm) !Error {
+    let signature = key.sign(token_buf, signature_algorithm(algorithm)) ! {
+        throw .key("Signing with " + algorithm_name(algorithm) + " failed")
+    }
+    // JWS writes ECDSA signatures as r and s side by side, not in DER
+    if is_ecdsa(algorithm) {
+        signature = crypto.ecdsa_signature_to_raw(signature, ec_curve(algorithm)) ! {
+            throw .key("Signing with " + algorithm_name(algorithm) + " failed")
+        }
+    }
+    token_buf.write_byte('.')
+    base64url_append(token_buf, signature)
+}
+
+fn checked_timestamp_int(ts: uint) int !Error {
+    if ts > int.$max.to(uint) {
+        throw .claim("Token timestamp exceeds the supported integer range")
+    }
+    return ts.to(int)
+}
+
+fn checked_offset_timestamp_int(base: uint, offset: uint) int !Error {
+    let sum = base.checked_add(offset) ! throw .claim("Token timestamp overflows")
+    return checked_timestamp_int(sum) !>
+}
+
+// Encodes the JOSE header as base64url, using zero-allocation static strings for common headers.
+fn encode_header_b64(build: BuildConfig) String {
+    let extra = build.headers
+    if !isset(extra) && build.key_id.length == 0 && build.cty.length == 0 && build.typ == "JWT" {
+        return static_header_b64(build.algorithm)
+    }
+    let header_json = ByteBuffer.new(96)
+    if !isset(extra) {
+        header_json.write("{\"alg\":\"")
+        header_json.write(algorithm_name(build.algorithm))
+        header_json.write("\"")
+        if build.typ.length > 0 {
+            header_json.write(",\"typ\":")
+            json.encode_into(build.typ, header_json) ! {}
+        }
+        if build.key_id.length > 0 {
+            header_json.write(",\"kid\":")
+            json.encode_into(build.key_id, header_json) ! {}
+        }
+        if build.cty.length > 0 {
+            header_json.write(",\"cty\":")
+            json.encode_into(build.cty, header_json) ! {}
+        }
+        header_json.write_byte('}')
+    } else {
+        let obj = json.new_object()
+        let hv: json.Value = obj
+        each extra as value, name {
+            hv = hv.set(name, value)
+        }
+        // `alg` is always controlled by the caller's selected Algorithm
+        hv = hv.set("alg", json.new_string(algorithm_name(build.algorithm)))
+        if build.typ.length > 0 : hv = hv.set("typ", json.new_string(build.typ))
+        if build.key_id.length > 0 : hv = hv.set("kid", json.new_string(build.key_id))
+        if build.cty.length > 0 : hv = hv.set("cty", json.new_string(build.cty))
+        json.encode_into(hv, header_json) ! {}
+    }
+    return base64url_encode_bytes(header_json)
+}
+
+fn write_payload_json_value(claims: json.Value, build: BuildConfig, payload_buf: ByteBuffer) !Error {
+    if !claims.is_object {
+        throw .claim("The claims of a token must be a JSON object")
+    }
+    let payload = claims
+    if build.has_claim_overrides() {
+        // Copy so the caller's `claims` object is never mutated
+        let copy = json.new_object()
+        match claims {
+            Map[json.Value] as object => each object as value, name : copy.set(name, value)
+            default => {}
+        }
+        let now = build.now_seconds ?? now_seconds()
+        let explicit_iat = build.issued_at
+        if isset(explicit_iat) {
+            copy.set("iat", json.new_int(checked_timestamp_int(explicit_iat) !>))
+        } else if build.expires_in_seconds > 0 || build.include_issued_at {
+            copy.set("iat", json.new_int(checked_timestamp_int(now) !>))
+        }
+        if build.expires_in_seconds > 0 {
+            copy.set("exp", json.new_int(checked_offset_timestamp_int(now, build.expires_in_seconds) !>))
+        }
+        let nbf_off = build.not_before_in_seconds
+        if isset(nbf_off) {
+            copy.set("nbf", json.new_int(checked_offset_timestamp_int(now, nbf_off) !>))
+        }
+        if build.issuer.length > 0 : copy.set("iss", json.new_string(build.issuer))
+        if build.subject.length > 0 : copy.set("sub", json.new_string(build.subject))
+        let auds = build.audiences
+        if isset(auds) && auds.length > 0 {
+            let arr = Array[json.Value]{}
+            each auds as a : arr.append(json.new_string(a))
+            copy.set("aud", json.new_array(arr))
+        } else if build.audience.length > 0 {
+            copy.set("aud", json.new_string(build.audience))
+        }
+        if build.id.length > 0 : copy.set("jti", json.new_string(build.id))
+        payload = copy
+    }
+    payload_buf.clear()
+    json.encode_into(payload, payload_buf) ! {}
+}
+
+fn write_signing_input_value(claims: json.Value, build: BuildConfig, payload_buf: ByteBuffer, token_buf: ByteBuffer) !Error {
+    write_payload_json_value(claims, build, payload_buf) !>
+    let header_b64 = encode_header_b64(build)
+    token_buf.clear()
+    token_buf.write(header_b64)
+    token_buf.write_byte('.')
+    base64url_append(token_buf, payload_buf)
+}
+
+fn write_signing_input_typed(claims: $T, build: BuildConfig, payload_buf: ByteBuffer, token_buf: ByteBuffer) !Error {
+    payload_buf.clear()
+    json.encode_into(claims, payload_buf) ! {}
+    if payload_buf.length == 0 || payload_buf[0] != '{' {
+        throw .claim("The claims of a token must be a JSON object")
+    }
+    let header_b64 = encode_header_b64(build)
+    token_buf.clear()
+    token_buf.write(header_b64)
+    token_buf.write_byte('.')
+    base64url_append(token_buf, payload_buf)
 }

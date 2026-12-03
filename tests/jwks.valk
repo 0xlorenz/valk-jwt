@@ -2,6 +2,7 @@ use jwt
 use valk.core
 use valk.crypto
 use valk.http
+use valk.thread
 use valk.time
 
 value JWKS_RSA_ONLY ("{\"keys\": [{\"kty\": \"RSA\", \"kid\": \"rsa-1\", \"use\": \"sig\", \"alg\": \"RS256\", \"n\": \"tU7rAMI9p-KnG1QLT5d2OjZ524mKZVl8S2rT5VoGACkkjUah9uxjh-ClXB8BLDWUmsXnG2WuMKOMQm62E8sud2I1ql-ype0RMDGRX7kBskFWzQU9RWcwbhVGLC-7Hi5t7wVBaI_nnOOhl3h6X_KLlAIFMGaaOtt-L81V37iQcMcnqDGSrfE25wg4WWoSzWaQbZ5eOGnH7ezFJr5dYbNO5EUFl53etEfFlSdm4WmDHQ0Zx6FoSQqcmcbMMg-tJPnDRoT7wo5hsRrm8fwy7DMnBVCzMXxTRHcfUTBlz8N9-PpMEm9tF5tx-syNR8_K1grTPaTwkSzzgPavSlLbTCVvQQ\", \"e\": \"AQAB\"}]}")
@@ -12,11 +13,20 @@ class JwksServerState {
     body: String ("")
     status: u16 (200)
     fetches: uint (0)
+    delay_ms: uint (0)
+    cache_control: String ("")
 
-    fn set_response(body: String, status: u16 (200)) @threadsafe {
+    fn set_response(body: String, status: u16 (200), cache_control: String ("")) @threadsafe {
         this.mutex.lock()
         this.body = body
         this.status = status
+        this.cache_control = cache_control
+        this.mutex.unlock()
+    }
+
+    fn set_delay(ms: uint) @threadsafe {
+        this.mutex.lock()
+        this.delay_ms = ms
         this.mutex.unlock()
     }
 
@@ -32,8 +42,13 @@ class JwksServerState {
         this.fetches++
         let body = this.body
         let status = this.status
+        let delay = this.delay_ms
+        let cc = this.cache_control
         this.mutex.unlock()
-        return http.Response.json(body, status)
+        if delay > 0 : time.sleep_ms(delay)
+        let res = http.Response.json(body, status)
+        if cc.length > 0 : res.set_header("Cache-Control", cc)
+        return res
     }
 }
 
@@ -247,4 +262,136 @@ test "JWKS client: HTTP errors, invalid JWKS and failed refresh keeps cache" {
     unreachable.keys() ! { conn_err = E is .fetch }
     assert(conn_err)
     unreachable.close()
+}
+
+test "JWKS client: pre-fetch validation, singleflight coroutines, multi-thread safety, limits, Cache-Control" {
+    let state: atomic JwksServerState = .{}
+    state.set_response(JWKS_RSA_AND_ED)
+    state.set_delay(60)
+    let server = http.Server.new("127.0.0.1", 19745, jwks_handler(state))
+    let running = co server.start(1)
+    time.sleep_ms(20)
+
+    let client = jwt.JwksClient.new("http://127.0.0.1:19745/jwks.json", .{
+        cache_ttl_seconds: 300
+        min_refresh_seconds: 10
+    })
+
+    // Pre-fetch validation: malformed tokens, alg:none, wrong alg, and oversized tokens do NOT hit network
+    let bad_1part = false
+    client.verify("not-a-jwt", options_for(jwt.Algorithm.rs256)) ! { bad_1part = E is .syntax }
+    assert(bad_1part)
+
+    let alg_none = jwt.base64url_encode("{\"alg\":\"none\",\"kid\":\"bogus\"}") + "." + jwt.base64url_encode("{\"sub\":\"x\"}") + "."
+    let bad_none = false
+    client.verify(alg_none, options_for(jwt.Algorithm.rs256)) ! { bad_none = E is .algorithm }
+    assert(bad_none)
+
+    let wrong_alg = false
+    client.verify(PY_EDDSA, options_for(jwt.Algorithm.rs256)) ! { wrong_alg = E is .algorithm }
+    assert(wrong_alg)
+
+    let too_big_opts = jwt.Options { algorithm: jwt.Algorithm.rs256, max_token_bytes: 32 }
+    let bad_size = false
+    client.verify(PY_RS256, too_big_opts) ! { bad_size = E is .syntax }
+    assert(bad_size)
+
+    assert(state.fetch_count() == 0)
+
+    // Singleflight across 8 concurrent coroutines on cold cache -> only 1 HTTP fetch!
+    let c1 = co client.verify(PY_RS256, options_for(jwt.Algorithm.rs256))
+    let c2 = co client.verify(PY_RS256, options_for(jwt.Algorithm.rs256))
+    let c3 = co client.verify(PY_EDDSA, options_for(jwt.Algorithm.eddsa))
+    let c4 = co client.verify(PY_EDDSA, options_for(jwt.Algorithm.eddsa))
+    let c5 = co client.keys()
+    let c6 = co client.keys()
+    let c7 = co client.verify(PY_RS256, options_for(jwt.Algorithm.rs256))
+    let c8 = co client.verify(PY_EDDSA, options_for(jwt.Algorithm.eddsa))
+
+    assert((await c1 !!).subject == "python")
+    assert((await c2 !!).subject == "python")
+    assert((await c3 !!).subject == "python")
+    assert((await c4 !!).subject == "python")
+    assert((await c5 !!).length == 2)
+    assert((await c6 !!).length == 2)
+    assert((await c7 !!).subject == "python")
+    assert((await c8 !!).subject == "python")
+    assert(state.fetch_count() == 1)
+
+    // Multi-thread sharing of a single JwksClient across 4 OS threads -> singleflight coalesces to 1 fetch
+    let shared_client = jwt.JwksClient.new("http://127.0.0.1:19745/jwks.json", .{
+        cache_ttl_seconds: 300
+        min_refresh_seconds: 10
+    })
+    let threads = Array[thread.Thread[bool]]{}
+    let ti: uint = 0
+    while ti < 4 {
+        let th = thread.Thread[bool].start(fn() bool {
+            let cl1 = shared_client.verify(PY_RS256, jwt.Options { algorithm: jwt.Algorithm.rs256 }) ! return false
+            let cl2 = shared_client.verify(PY_EDDSA, jwt.Options { algorithm: jwt.Algorithm.eddsa }) ! return false
+            return cl1.subject == "python" && cl2.subject == "python"
+        }) !!
+        threads.append(th)
+        ti++
+    }
+    each threads as th {
+        assert(th.await())
+    }
+    assert(state.fetch_count() == 2)
+    shared_client.close()
+
+    // No delay for fast sequential tests
+    state.set_delay(0)
+
+    // cache_ttl_seconds: 0 disables TTL caching (sequential calls refetch)
+    let no_cache = jwt.JwksClient.new("http://127.0.0.1:19745/jwks.json", .{ cache_ttl_seconds: 0 })
+    let before_nc = state.fetch_count()
+    no_cache.keys() !!
+    no_cache.keys() !!
+    assert(state.fetch_count() == before_nc + 2)
+    no_cache.close()
+
+    // Huge TTL and min_refresh_seconds do NOT overflow uint multiplication
+    let huge_ttl = jwt.JwksClient.new("http://127.0.0.1:19745/jwks.json", .{
+        cache_ttl_seconds: uint.$max
+        min_refresh_seconds: uint.$max
+    })
+    let before_ht = state.fetch_count()
+    assert((huge_ttl.verify(PY_RS256, options_for(jwt.Algorithm.rs256)) !!).subject == "python")
+    assert((huge_ttl.verify(PY_RS256, options_for(jwt.Algorithm.rs256)) !!).subject == "python")
+    assert(state.fetch_count() == before_ht + 1)
+    huge_ttl.close()
+
+    // max_response_bytes rejects oversized JWKS responses with .fetch
+    let tiny_limit = jwt.JwksClient.new("http://127.0.0.1:19745/jwks.json", .{ max_response_bytes: 32 })
+    let resp_too_big = false
+    tiny_limit.keys() ! { resp_too_big = E is .fetch }
+    assert(resp_too_big)
+    tiny_limit.close()
+
+    // Cache-Control: max-age=1 overrides long default cache_ttl_seconds when respect_cache_control is true
+    state.set_response(JWKS_RSA_ONLY, 200, "public, max-age=1")
+    let cc_client = jwt.JwksClient.new("http://127.0.0.1:19745/jwks.json", .{
+        cache_ttl_seconds: 300
+        respect_cache_control: true
+    })
+    let before_cc = state.fetch_count()
+    cc_client.keys() !!
+    cc_client.keys() !!
+    assert(state.fetch_count() == before_cc + 1)
+    time.sleep_ms(1100)
+    cc_client.keys() !!
+    assert(state.fetch_count() == before_cc + 2)
+
+    // Cache-Control: no-store forces immediate refetch on next call
+    state.set_response(JWKS_RSA_ONLY, 200, "no-store")
+    cc_client.refresh() !!
+    let after_nostore = state.fetch_count()
+    cc_client.keys() !!
+    assert(state.fetch_count() == after_nostore + 1)
+    cc_client.close()
+
+    client.close()
+    server.request_shutdown(1000)
+    await running !!
 }
