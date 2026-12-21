@@ -46,7 +46,7 @@ global jwks_local_cache: Map[LocalJwksEntry] (.{})
 value JWKS_LOCAL_CACHE_MAX (64)
 
 fn local_cache_get(client_id: uint, gen: uint) ?KeySet {
-    let entry = jwks_local_cache.get(client_id.to_string()) !? null
+    let entry = jwks_local_cache.get(client_id.to_string()) ! null
     if isset(entry) && entry.gen == gen : return entry.keyset
     return null
 }
@@ -384,12 +384,12 @@ class JwksState {
                 throw .key("No key with id '" + id + "' in the key set")
             }
             let refreshed, _ = this.refresh_coalesced(true, snap.gen, false) !>
-            let key = refreshed.get(id) ?! throw .key("No key with id '" + id + "' in the key set")
+            let key = refreshed.get(id) ?? throw .key("No key with id '" + id + "' in the key set")
             return (key, refreshed.algorithm_of(id) ?? "")
         }
 
         let fetched, _ = this.refresh_coalesced(false, snap.gen, false) !>
-        let key = fetched.get(id) ?! throw .key("No key with id '" + id + "' in the key set")
+        let key = fetched.get(id) ?? throw .key("No key with id '" + id + "' in the key set")
         return (key, fetched.algorithm_of(id) ?? "")
     }
 
@@ -438,7 +438,7 @@ class JwksState {
         }
 
         if !leader {
-            let w = waker ?! panic("Missing JWKS waiter waker")
+            let w = waker ?? panic("Missing JWKS waiter waker")
             while true {
                 w.wait(0)
                 let done = false
@@ -469,7 +469,7 @@ class JwksState {
         }
 
         // Leader executes HTTP fetch and JWKS parse outside the lock
-        let cfg = config ?! panic("Missing JWKS fetch config")
+        let cfg = config ?? panic("Missing JWKS fetch config")
         let outcome = fetch_jwks_outcome(cfg)
         let fetched_set = outcome.set
         let fetched_body = outcome.body
@@ -558,7 +558,7 @@ fn fetch_jwks_once(cfg: JwksFetchConfig) JwksFetchResult !Error {
         throw .fetch("JWKS response from '" + cfg.url + "' exceeds maximum allowed size of " + cfg.max_response_bytes + " bytes")
     }
     let set = KeySet.from_jwks(res.body) !>
-    let cc = res.headers.get("cache-control") !? null
+    let cc = res.headers.get("cache-control") ! null
     return JwksFetchResult { set: set, body: res.body, cache_control: cc }
 }
 

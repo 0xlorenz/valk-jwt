@@ -37,7 +37,7 @@ value JWKS_MAX_JSON_ENTRIES (16_384)
         let set = KeySet {}
         each list as item {
             if !item.is_object : continue
-            let id = item.get("kid").string_value() !? ""
+            let id = item.get("kid").string_value() ! ""
             if id.length == 0 : continue
             // RFC 7517 section 4.2: if `use` is present, it must be `"sig"`
             if item.has("use") {
@@ -50,7 +50,7 @@ value JWKS_MAX_JSON_ENTRIES (16_384)
                 if !ops.is_array : continue
                 let can_verify = false
                 each ops.array as op {
-                    let op_name = op.string_value() !? ""
+                    let op_name = op.string_value() ! ""
                     if op_name == "verify" {
                         can_verify = true
                         break
@@ -60,7 +60,7 @@ value JWKS_MAX_JSON_ENTRIES (16_384)
             }
             let key = crypto.PublicKey.from_jwk(item.encode()) ! continue
             set.keys.set(id, key)
-            let algorithm = item.get("alg").string_value() !? ""
+            let algorithm = item.get("alg").string_value() ! ""
             if algorithm.length > 0 : set.algorithms.set(id, algorithm)
         }
         return set
@@ -80,12 +80,12 @@ value JWKS_MAX_JSON_ENTRIES (16_384)
 
     /// Returns the key with id `key_id`, or null.
     + fn get(key_id: String) ?crypto.PublicKey {
-        return this.keys.get(key_id) !? null
+        return this.keys.get(key_id) ! null
     }
 
     /// Returns the pinned algorithm name for `key_id` (e.g. `"RS256"`), or null if unrestricted.
     + fn algorithm_of(key_id: String) ?String {
-        return this.algorithms.get(key_id) !? null
+        return this.algorithms.get(key_id) ! null
     }
 
     /// Returns whether the set holds a key with id `key_id`.
@@ -127,8 +127,8 @@ value JWKS_MAX_JSON_ENTRIES (16_384)
     let parsed = parse_header_for_options(token, options) !>
     let id = parsed.header.kid
     if id.length == 0 : throw .key("This token names no key ('kid')")
-    let key = keys.get(id) ?! throw .key("No key with id '" + id + "' in the key set")
-    let limited = keys.algorithms.get(id) !? ""
+    let key = keys.get(id) ?? throw .key("No key with id '" + id + "' in the key set")
+    let limited = keys.algorithms.get(id) ! ""
     let expected = algorithm_name(parsed.algorithm)
     if limited.length > 0 && limited != expected {
         throw .algorithm("Key '" + id + "' is for " + limited + ", not for " + expected)
@@ -149,8 +149,8 @@ value JWKS_MAX_JSON_ENTRIES (16_384)
     let parsed = parse_header_for_options(token, options) !>
     let id = parsed.header.kid
     if id.length == 0 : throw .key("This token names no key ('kid')")
-    let key = keys.get(id) ?! throw .key("No key with id '" + id + "' in the key set")
-    let limited = keys.algorithms.get(id) !? ""
+    let key = keys.get(id) ?? throw .key("No key with id '" + id + "' in the key set")
+    let limited = keys.algorithms.get(id) ! ""
     let expected = algorithm_name(parsed.algorithm)
     if limited.length > 0 && limited != expected {
         throw .algorithm("Key '" + id + "' is for " + limited + ", not for " + expected)

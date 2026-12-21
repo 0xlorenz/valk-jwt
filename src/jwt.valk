@@ -63,7 +63,7 @@ use valk.time
     }
     /// Returns a header parameter as text, or `""` when absent or not a string.
     + fn string(name: String) String {
-        return this.data.get(name).string_value() !? ""
+        return this.data.get(name).string_value() ! ""
     }
     /// Returns whether the header contains a parameter with this name.
     + fn has(name: String) bool {
@@ -141,15 +141,15 @@ use valk.time
     }
     /// Returns a claim as text, or "" when it is not there.
     + fn string(name: String) String {
-        return this.data.get(name).string_value() !? ""
+        return this.data.get(name).string_value() ! ""
     }
     /// Returns a claim as a number, or 0.
     + fn int(name: String) int {
-        return this.data.get(name).int_value() !? 0
+        return this.data.get(name).int_value() ! 0
     }
     /// Returns a claim as a bool, or false.
     + fn bool(name: String) bool {
-        return this.data.get(name).bool_value() !? false
+        return this.data.get(name).bool_value() ! false
     }
     /// Returns whether the token says anything about this claim.
     + fn has(name: String) bool {

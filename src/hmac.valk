@@ -186,7 +186,7 @@ use valk.io
         let primary = options.algorithm
         let list = options.algorithms
         if isset(list) && list.length > 0 {
-            primary = list.get(0) !? options.algorithm
+            primary = list.get(0) ! options.algorithm
         }
         return HmacVerifier {
             primary_algorithm: primary
