@@ -202,3 +202,7 @@ A secret and a key never stand in for each other: `decode` refuses the key algor
 
 `make test` runs the suite, `make example` runs the example, `make lint` checks the sources and
 `make docs` regenerates the API documentation.
+
+## License
+
+[MIT](LICENSE).
