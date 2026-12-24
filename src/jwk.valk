@@ -1,0 +1,662 @@
+use valk.crypto
+use valk.json
+use valk.mem
+
+/// Computes the RFC 7638 JWK thumbprint of `jwk` using `hash` (default SHA-256) and returns it
+/// as unpadded base64url.
+///
+/// Supports `RSA`, `EC`, `OKP`, and `oct` JWKs (both public and private — private/optional
+/// members are ignored per RFC 7638). Throws `syntax` for invalid JSON or base64url and `key`
+/// for unsupported `kty` or missing required members.
++ fn jwk_thumbprint(jwk: local &[u8], hash: crypto.HashAlgorithm (crypto.HashAlgorithm.sha256)) String !Error {
+    let out: [u8 x 128] = @undefined
+    let n = jwk_thumbprint_in(jwk, &out, hash) !>
+    return (&out[0 .. n]).to_string()
+}
+
+/// Computes the RFC 7638 JWK thumbprint of `jwk` directly into caller-provided `out` as unpadded
+/// base64url and returns the number of bytes written (43 for SHA-256, 64 for SHA-384, 86 for SHA-512).
++ fn jwk_thumbprint_in(
+    jwk: local &[u8],
+    out: local mut &[u8],
+    hash: crypto.HashAlgorithm (crypto.HashAlgorithm.sha256)
+) uint !Error {
+    let digest_len = crypto.digest_size(hash)
+    let needed = base64url_encoded_size(digest_len)
+    if out.length < needed {
+        throw .syntax("Output buffer is too small for thumbprint (" + out.length + " < " + needed + ")")
+    }
+    let value = json.decode(jwk, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
+        throw .syntax("The JWK is not valid JSON")
+    }
+    if !value.is_object : throw .syntax("The JWK must be a JSON object")
+    let canonical = canonical_jwk_thumbprint_json(value) !>
+    let digest: [u8 x 64] = @undefined
+    let dlen = crypto.hash_in(canonical, hash, &digest)
+    return base64url_encode_in(&digest[0 .. dlen], out)
+}
+
+/// Computes the RFC 7638 JWK thumbprint of a `crypto.PublicKey` (default SHA-256).
++ fn public_key_thumbprint(
+    key: crypto.PublicKey,
+    hash: crypto.HashAlgorithm (crypto.HashAlgorithm.sha256)
+) String !Error {
+    let jwk = public_key_to_jwk(key, "", null, "") !>
+    return jwk_thumbprint(jwk, hash) !>
+}
+
+/// Computes the RFC 7638 JWK thumbprint of a `crypto.PrivateKey` (default SHA-256).
++ fn private_key_thumbprint(
+    key: crypto.PrivateKey,
+    hash: crypto.HashAlgorithm (crypto.HashAlgorithm.sha256)
+) String !Error {
+    let pub = key.public_key() ! throw .key("Failed to derive public key")
+    return public_key_thumbprint(pub, hash) !>
+}
+
+/// Computes the RFC 7638 `oct` JWK thumbprint of a symmetric HMAC `secret` (default SHA-256).
++ fn secret_thumbprint(
+    secret: local &[u8],
+    hash: crypto.HashAlgorithm (crypto.HashAlgorithm.sha256)
+) String !Error {
+    if secret.length == 0 : throw .key("The secret is empty")
+    let canonical = ByteBuffer.new(base64url_encoded_size(secret.length) + 24)
+    canonical.write("{\"k\":\"")
+    base64url_append(canonical, secret)
+    canonical.write("\",\"kty\":\"oct\"}")
+    let digest: [u8 x 64] = @undefined
+    let dlen = crypto.hash_in(canonical, hash, &digest)
+    return base64url_encode_bytes(&digest[0 .. dlen])
+}
+
+/// Imports a public key (`RSA`, `EC` P-256/P-384/P-521, or `OKP` Ed25519) from a JWK JSON document.
++ fn public_key_from_jwk(jwk: local &[u8]) crypto.PublicKey !Error {
+    let value = json.decode(jwk, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
+        throw .syntax("The JWK is not valid JSON")
+    }
+    if !value.is_object : throw .syntax("The JWK must be a JSON object")
+    return crypto.PublicKey.from_jwk(jwk) ! throw .key("Unsupported or invalid public JWK")
+}
+
+/// Exports a `crypto.PublicKey` (`RSA`, `EC` P-256/P-384/P-521, or `OKP` Ed25519) as a JWK JSON
+/// document (RFC 7517).
+///
+/// Optional `key_id` (`kid`), `algorithm` (`alg`), and `usage` (`use`, default `"sig"`) are
+/// included when non-empty/set. Throws `algorithm` when `algorithm` is an HMAC algorithm or does
+/// not fit `key`.
++ fn public_key_to_jwk(
+    key: crypto.PublicKey,
+    key_id: String (""),
+    algorithm: ?Algorithm (null),
+    usage: String ("sig")
+) String !Error {
+    if isset(algorithm) {
+        if is_hmac(algorithm) {
+            throw .algorithm(algorithm_name(algorithm) + " cannot be paired with an asymmetric public key")
+        }
+        if !key_fits(algorithm, key.key_type(), key.bits(), true) {
+            throw .key("This public key does not fit " + algorithm_name(algorithm))
+        }
+    }
+    let parts = extract_public_key_parts(key) !>
+    let out = ByteBuffer.new(256)
+    write_public_jwk_json(out, parts, key_id, algorithm, usage)
+    return out.into_string()
+}
+
+/// Exports a `crypto.PrivateKey` (`RSA`, `EC` P-256/P-384/P-521, or `OKP` Ed25519) as a private
+/// JWK JSON document (RFC 7517 / RFC 7518 / RFC 8037).
++ fn private_key_to_jwk(
+    key: crypto.PrivateKey,
+    key_id: String (""),
+    algorithm: ?Algorithm (null),
+    usage: String ("sig")
+) String !Error {
+    if isset(algorithm) {
+        if is_hmac(algorithm) {
+            throw .algorithm(algorithm_name(algorithm) + " cannot be paired with an asymmetric private key")
+        }
+        if !key_fits(algorithm, key.key_type(), key.bits(), true) {
+            throw .key("This private key does not fit " + algorithm_name(algorithm))
+        }
+    }
+    let pem = key.to_pem() ! throw .key("Failed to export private key")
+    let der = pem_to_der(pem) !>
+    let seq_start, seq_len, _ = jwk_der_read(der, 0, 0x30) !>
+    let seq = der.view(seq_start, seq_len)
+    // PKCS#8 PrivateKeyInfo: version, AlgorithmIdentifier, privateKey OCTET STRING
+    let _, _, pos = jwk_der_read(seq, 0, 0x02) !>
+    let alg_start, alg_len, pos2 = jwk_der_read(seq, pos, 0x30) !>
+    let alg = seq.view(alg_start, alg_len)
+    let oid_start, oid_len, alg_pos = jwk_der_read(alg, 0, 0x06) !>
+    let oid = alg.view(oid_start, oid_len)
+    let priv_start, priv_len, _ = jwk_der_read(seq, pos2, 0x04) !>
+    let priv = seq.view(priv_start, priv_len)
+
+    let out = ByteBuffer.new(1024)
+    if mem.equals(oid, jwk_oid_rsa_body()) || mem.equals(oid, jwk_oid_rsassa_pss_body()) {
+        // PKCS#1 RSAPrivateKey: version, n, e, d, p, q, dp, dq, qi
+        let r_start, r_len, _ = jwk_der_read(priv, 0, 0x30) !>
+        let rsa = priv.view(r_start, r_len)
+        let _, _, p0 = jwk_der_read(rsa, 0, 0x02) !>
+        let n, p1 = jwk_der_read_uint_bytes(rsa, p0) !>
+        let e, p2 = jwk_der_read_uint_bytes(rsa, p1) !>
+        let d, p3 = jwk_der_read_uint_bytes(rsa, p2) !>
+        let p, p4 = jwk_der_read_uint_bytes(rsa, p3) !>
+        let q, p5 = jwk_der_read_uint_bytes(rsa, p4) !>
+        let dp, p6 = jwk_der_read_uint_bytes(rsa, p5) !>
+        let dq, p7 = jwk_der_read_uint_bytes(rsa, p6) !>
+        let qi, _ = jwk_der_read_uint_bytes(rsa, p7) !>
+        out.write("{\"kty\":\"RSA\",\"n\":\"")
+        base64url_append(out, n)
+        out.write("\",\"e\":\"")
+        base64url_append(out, e)
+        out.write("\",\"d\":\"")
+        base64url_append(out, d)
+        out.write("\",\"p\":\"")
+        base64url_append(out, p)
+        out.write("\",\"q\":\"")
+        base64url_append(out, q)
+        out.write("\",\"dp\":\"")
+        base64url_append(out, dp)
+        out.write("\",\"dq\":\"")
+        base64url_append(out, dq)
+        out.write("\",\"qi\":\"")
+        base64url_append(out, qi)
+        out.write_byte('"')
+        append_jwk_meta(out, key_id, algorithm, usage)
+        out.write_byte('}')
+        return out.into_string()
+    }
+
+    if mem.equals(oid, jwk_oid_ec_body()) {
+        let crv_start, crv_len, _ = jwk_der_read(alg, alg_pos, 0x06) !>
+        let crv_oid = alg.view(crv_start, crv_len)
+        let crv_name, coord_size = ec_oid_to_info(crv_oid) !>
+        // RFC 5915 ECPrivateKey: SEQUENCE { INTEGER 1, OCTET STRING d, ... }
+        let ec_start, ec_len, _ = jwk_der_read(priv, 0, 0x30) !>
+        let ec_seq = priv.view(ec_start, ec_len)
+        let _, _, ep1 = jwk_der_read(ec_seq, 0, 0x02) !>
+        let d_start, d_len, _ = jwk_der_read(ec_seq, ep1, 0x04) !>
+        let d_padded = pad_fixed_width(ec_seq.view(d_start, d_len), coord_size) !>
+        let pub = key.public_key() ! throw .key("Failed to derive EC public key")
+        let pub_parts = extract_public_key_parts(pub) !>
+        out.write("{\"kty\":\"EC\",\"crv\":\"")
+        out.write(crv_name)
+        out.write("\",\"x\":\"")
+        base64url_append(out, pub_parts.x)
+        out.write("\",\"y\":\"")
+        base64url_append(out, pub_parts.y)
+        out.write("\",\"d\":\"")
+        base64url_append(out, d_padded)
+        out.write_byte('"')
+        append_jwk_meta(out, key_id, algorithm, usage)
+        out.write_byte('}')
+        return out.into_string()
+    }
+
+    if mem.equals(oid, jwk_oid_ed25519_body()) {
+        // RFC 8410: OCTET STRING wrapping a 32-byte OCTET STRING seed
+        let seed_start, seed_len, _ = jwk_der_read(priv, 0, 0x04) !>
+        if seed_len != 32 : throw .key("Invalid Ed25519 private key length")
+        let pub = key.public_key() ! throw .key("Failed to derive Ed25519 public key")
+        let pub_parts = extract_public_key_parts(pub) !>
+        out.write("{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"")
+        base64url_append(out, pub_parts.x)
+        out.write("\",\"d\":\"")
+        base64url_append(out, priv.view(seed_start, seed_len))
+        out.write_byte('"')
+        append_jwk_meta(out, key_id, algorithm, usage)
+        out.write_byte('}')
+        return out.into_string()
+    }
+
+    throw .key("Unsupported private key type for JWK export")
+}
+
+/// Imports a `crypto.PrivateKey` (`RSA`, `EC` P-256/P-384/P-521, or `OKP` Ed25519) from a private
+/// JWK JSON document.
++ fn private_key_from_jwk(jwk: local &[u8]) crypto.PrivateKey !Error {
+    let value = json.decode(jwk, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
+        throw .syntax("The JWK is not valid JSON")
+    }
+    if !value.is_object : throw .syntax("The JWK must be a JSON object")
+    let kty = value.get("kty").string_value() ! throw .key("The JWK is missing 'kty'")
+
+    if kty == "OKP" {
+        let crv = value.get("crv").string_value() ! throw .key("OKP JWK is missing 'crv'")
+        if crv != "Ed25519" : throw .key("Unsupported OKP curve '" + crv + "'")
+        let d = jwk_required_b64(value, "d") !>
+        if d.bytes != 32 : throw .key("Ed25519 private key 'd' must be 32 bytes")
+        let priv = crypto.PrivateKey.from_ed25519_seed(d) ! throw .key("Invalid Ed25519 private JWK")
+        if value.has("x") {
+            let x = jwk_required_b64(value, "x") !>
+            let pub = priv.public_key() ! throw .key("Invalid Ed25519 private JWK")
+            let derived = extract_public_key_parts(pub) !>
+            if !crypto.constant_time_equals(x, derived.x) {
+                throw .key("OKP JWK public parameter 'x' does not match private key 'd'")
+            }
+        }
+        return priv
+    }
+
+    if kty == "EC" {
+        let crv = value.get("crv").string_value() ! throw .key("EC JWK is missing 'crv'")
+        let coord_size, crv_oid_tlv = ec_name_to_info(crv) !>
+        let d = jwk_required_b64(value, "d") !>
+        if d.bytes != coord_size : throw .key("EC private key 'd' length does not match curve " + crv)
+        let ec_body = ByteBuffer.new(256)
+        // version = 1
+        let one: [u8 x 1] = .{ 1 }
+        ec_body.write(jwk_der_integer(&one))
+        ec_body.write(jwk_der_octet_string(d))
+        let has_xy = value.has("x") || value.has("y")
+        let jwk_x = ""
+        let jwk_y = ""
+        if has_xy {
+            jwk_x = jwk_required_b64(value, "x") !>
+            jwk_y = jwk_required_b64(value, "y") !>
+            if jwk_x.bytes != coord_size || jwk_y.bytes != coord_size {
+                throw .key("EC public coordinates do not match curve " + crv)
+            }
+            let pt = ByteBuffer.new(1 + coord_size * 2)
+            pt.write_byte(4)
+            pt.write(jwk_x)
+            pt.write(jwk_y)
+            // [1] EXPLICIT BIT STRING (publicKey)
+            ec_body.write(jwk_der_element(0xA1, jwk_der_bit_string(pt)))
+        }
+        let zero: [u8 x 1] = .{ 0 }
+        let alg_id = jwk_der_sequence(jwk_der_oid(jwk_oid_ec_body()) + crv_oid_tlv)
+        let pkcs8 = jwk_der_sequence(
+            jwk_der_integer(&zero) + alg_id + jwk_der_octet_string(jwk_der_sequence(ec_body))
+        )
+        let priv = crypto.PrivateKey.from_der(pkcs8) ! throw .key("Invalid EC private JWK")
+        if has_xy {
+            let pub = priv.public_key() ! throw .key("Invalid EC private JWK")
+            let derived = extract_public_key_parts(pub) !>
+            if !crypto.constant_time_equals(jwk_x, derived.x) || !crypto.constant_time_equals(jwk_y, derived.y) {
+                throw .key("EC JWK public coordinates do not match private key 'd'")
+            }
+        }
+        return priv
+    }
+
+    if kty == "RSA" {
+        let n = jwk_required_b64(value, "n") !>
+        let e = jwk_required_b64(value, "e") !>
+        let d = jwk_required_b64(value, "d") !>
+        let p = jwk_required_b64(value, "p") !>
+        let q = jwk_required_b64(value, "q") !>
+        let dp = jwk_required_b64(value, "dp") !>
+        let dq = jwk_required_b64(value, "dq") !>
+        let qi = jwk_required_b64(value, "qi") !>
+        let zero: [u8 x 1] = .{ 0 }
+        let rsa_body = ByteBuffer.new(1024)
+        rsa_body.write(jwk_der_integer(&zero))
+        rsa_body.write(jwk_der_integer(n))
+        rsa_body.write(jwk_der_integer(e))
+        rsa_body.write(jwk_der_integer(d))
+        rsa_body.write(jwk_der_integer(p))
+        rsa_body.write(jwk_der_integer(q))
+        rsa_body.write(jwk_der_integer(dp))
+        rsa_body.write(jwk_der_integer(dq))
+        rsa_body.write(jwk_der_integer(qi))
+        let alg_id = jwk_der_sequence(jwk_der_oid(jwk_oid_rsa_body()) + jwk_bytes(.{ 0x05, 0x00 }))
+        let pkcs8 = jwk_der_sequence(
+            jwk_der_integer(&zero) + alg_id + jwk_der_octet_string(jwk_der_sequence(rsa_body))
+        )
+        return crypto.PrivateKey.from_der(pkcs8) ! throw .key("Invalid RSA private JWK")
+    }
+
+    throw .key("Unsupported private JWK key type '" + kty + "'")
+}
+
+/// Exports a symmetric HMAC `secret` as an `oct` JWK JSON document (RFC 7517 / RFC 7518 §6.4).
++ fn secret_to_jwk(
+    secret: local &[u8],
+    key_id: String (""),
+    algorithm: ?Algorithm (null),
+    usage: String ("sig")
+) String !Error {
+    if secret.length == 0 : throw .key("The secret is empty")
+    if isset(algorithm) && !is_hmac(algorithm) {
+        throw .algorithm(algorithm_name(algorithm) + " cannot be paired with a symmetric 'oct' key")
+    }
+    let out = ByteBuffer.new(base64url_encoded_size(secret.length) + 64)
+    out.write("{\"kty\":\"oct\",\"k\":\"")
+    base64url_append(out, secret)
+    out.write_byte('"')
+    append_jwk_meta(out, key_id, algorithm, usage)
+    out.write_byte('}')
+    return out.into_string()
+}
+
+/// Imports a symmetric secret from an `oct` JWK JSON document and returns its raw key bytes.
++ fn secret_from_jwk(jwk: local &[u8]) String !Error {
+    let value = json.decode(jwk, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
+        throw .syntax("The JWK is not valid JSON")
+    }
+    if !value.is_object : throw .syntax("The JWK must be a JSON object")
+    let kty = value.get("kty").string_value() ! throw .key("The JWK is missing 'kty'")
+    if kty != "oct" : throw .key("Expected 'oct' JWK, got '" + kty + "'")
+    return jwk_required_b64(value, "k") !>
+}
+
+// ============================================================================
+// Internal JWK / DER helpers
+// ============================================================================
+
+class PublicKeyParts {
+    kty: String
+    crv: String ("")
+    n: String ("")
+    e: String ("")
+    x: String ("")
+    y: String ("")
+}
+
+fn write_public_jwk_json(
+    out: ByteBuffer,
+    parts: PublicKeyParts,
+    key_id: String,
+    algorithm: ?Algorithm,
+    usage: String
+) {
+    if parts.kty == "RSA" {
+        out.write("{\"kty\":\"RSA\",\"n\":\"")
+        base64url_append(out, parts.n)
+        out.write("\",\"e\":\"")
+        base64url_append(out, parts.e)
+        out.write_byte('"')
+    } else if parts.kty == "EC" {
+        out.write("{\"kty\":\"EC\",\"crv\":\"")
+        out.write(parts.crv)
+        out.write("\",\"x\":\"")
+        base64url_append(out, parts.x)
+        out.write("\",\"y\":\"")
+        base64url_append(out, parts.y)
+        out.write_byte('"')
+    } else {
+        out.write("{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"")
+        base64url_append(out, parts.x)
+        out.write_byte('"')
+    }
+    append_jwk_meta(out, key_id, algorithm, usage)
+    out.write_byte('}')
+}
+
+fn append_jwk_meta(out: ByteBuffer, key_id: String, algorithm: ?Algorithm, usage: String) {
+    if usage.length > 0 {
+        out.write(",\"use\":")
+        json.encode_into(usage, out) ! {}
+    }
+    if isset(algorithm) {
+        out.write(",\"alg\":\"")
+        out.write(algorithm_name(algorithm))
+        out.write_byte('"')
+    }
+    if key_id.length > 0 {
+        out.write(",\"kid\":")
+        json.encode_into(key_id, out) ! {}
+    }
+}
+
+fn append_jwk_meta_str(out: ByteBuffer, key_id: String, alg_name: String, usage: String) {
+    if usage.length > 0 {
+        out.write(",\"use\":")
+        json.encode_into(usage, out) ! {}
+    }
+    if alg_name.length > 0 {
+        out.write(",\"alg\":")
+        json.encode_into(alg_name, out) ! {}
+    }
+    if key_id.length > 0 {
+        out.write(",\"kid\":")
+        json.encode_into(key_id, out) ! {}
+    }
+}
+
+fn canonical_jwk_thumbprint_json(value: json.Value) String !Error {
+    let kty = value.get("kty").string_value() ! throw .key("The JWK is missing 'kty'")
+    let out = ByteBuffer.new(256)
+    if kty == "RSA" {
+        let e = jwk_required_b64_str(value, "e") !>
+        let n = jwk_required_b64_str(value, "n") !>
+        out.write("{\"e\":")
+        json.encode_into(e, out) ! {}
+        out.write(",\"kty\":\"RSA\",\"n\":")
+        json.encode_into(n, out) ! {}
+        out.write_byte('}')
+        return out.into_string()
+    }
+    if kty == "EC" {
+        let crv = value.get("crv").string_value() ! throw .key("EC JWK is missing 'crv'")
+        if crv.length == 0 : throw .key("EC JWK is missing 'crv'")
+        let x = jwk_required_b64_str(value, "x") !>
+        let y = jwk_required_b64_str(value, "y") !>
+        out.write("{\"crv\":")
+        json.encode_into(crv, out) ! {}
+        out.write(",\"kty\":\"EC\",\"x\":")
+        json.encode_into(x, out) ! {}
+        out.write(",\"y\":")
+        json.encode_into(y, out) ! {}
+        out.write_byte('}')
+        return out.into_string()
+    }
+    if kty == "OKP" {
+        let crv = value.get("crv").string_value() ! throw .key("OKP JWK is missing 'crv'")
+        if crv.length == 0 : throw .key("OKP JWK is missing 'crv'")
+        let x = jwk_required_b64_str(value, "x") !>
+        out.write("{\"crv\":")
+        json.encode_into(crv, out) ! {}
+        out.write(",\"kty\":\"OKP\",\"x\":")
+        json.encode_into(x, out) ! {}
+        out.write_byte('}')
+        return out.into_string()
+    }
+    if kty == "oct" {
+        let k = jwk_required_b64_str(value, "k") !>
+        out.write("{\"k\":")
+        json.encode_into(k, out) ! {}
+        out.write(",\"kty\":\"oct\"}")
+        return out.into_string()
+    }
+    throw .key("Unsupported JWK key type '" + kty + "'")
+}
+
+fn jwk_required_b64_str(value: json.Value, name: String) String !Error {
+    let text = value.get(name).string_value() ! throw .key("The JWK is missing '" + name + "'")
+    if text.length == 0 : throw .key("The JWK member '" + name + "' is empty")
+    let decoded = base64url_decode_bytes(text) !>
+    if decoded.bytes == 0 : throw .key("The JWK member '" + name + "' is empty")
+    return text
+}
+
+fn jwk_required_b64(value: json.Value, name: String) String !Error {
+    let text = value.get(name).string_value() ! throw .key("The JWK is missing '" + name + "'")
+    if text.length == 0 : throw .key("The JWK member '" + name + "' is empty")
+    let decoded = base64url_decode_bytes(text) !>
+    if decoded.bytes == 0 : throw .key("The JWK member '" + name + "' is empty")
+    return decoded
+}
+
+fn extract_public_key_parts(key: crypto.PublicKey) PublicKeyParts !Error {
+    let pem = key.to_pem() ! throw .key("Failed to export public key")
+    let der = pem_to_der(pem) !>
+    let spki_start, spki_len, _ = jwk_der_read(der, 0, 0x30) !>
+    let spki = der.view(spki_start, spki_len)
+    let alg_start, alg_len, spki_pos = jwk_der_read(spki, 0, 0x30) !>
+    let alg = spki.view(alg_start, alg_len)
+    let oid_start, oid_len, alg_pos = jwk_der_read(alg, 0, 0x06) !>
+    let oid = alg.view(oid_start, oid_len)
+    let bits_start, bits_len, _ = jwk_der_read(spki, spki_pos, 0x03) !>
+    if bits_len < 2 || spki[bits_start] != 0 : throw .key("Invalid SPKI bit string")
+    let pub_bytes = spki.view(bits_start + 1, bits_len - 1)
+
+    if mem.equals(oid, jwk_oid_rsa_body()) || mem.equals(oid, jwk_oid_rsassa_pss_body()) {
+        let r_start, r_len, _ = jwk_der_read(pub_bytes, 0, 0x30) !>
+        let rsa = pub_bytes.view(r_start, r_len)
+        let n, p1 = jwk_der_read_uint_bytes(rsa, 0) !>
+        let e, _ = jwk_der_read_uint_bytes(rsa, p1) !>
+        return PublicKeyParts { kty: "RSA", n: n, e: e }
+    }
+    if mem.equals(oid, jwk_oid_ec_body()) {
+        let crv_start, crv_len, _ = jwk_der_read(alg, alg_pos, 0x06) !>
+        let crv_name, coord_size = ec_oid_to_info(alg.view(crv_start, crv_len)) !>
+        if pub_bytes.length != 1 + coord_size * 2 || pub_bytes[0] != 4 {
+            throw .key("Unsupported EC public point encoding")
+        }
+        let x = pub_bytes.view(1, coord_size).to_string()
+        let y = pub_bytes.view(1 + coord_size, coord_size).to_string()
+        return PublicKeyParts { kty: "EC", crv: crv_name, x: x, y: y }
+    }
+    if mem.equals(oid, jwk_oid_ed25519_body()) {
+        if pub_bytes.length != 32 : throw .key("Invalid Ed25519 public key length")
+        return PublicKeyParts { kty: "OKP", crv: "Ed25519", x: pub_bytes.to_string() }
+    }
+    throw .key("Unsupported public key type")
+}
+
+fn pem_to_der(pem: local &[u8]) String !Error {
+    let start: uint = 0
+    while start < pem.length && pem[start] != '\n' : start++
+    if start >= pem.length : throw .key("Invalid PEM encoding")
+    start++
+    // Find the start of the "-----END " footer line
+    let end = pem.length
+    let i = start
+    while i + 9 <= pem.length {
+        if pem[i] == '-' && pem.view(i, 9).equals("-----END ") {
+            end = i
+            break
+        }
+        i++
+    }
+    if end <= start : throw .key("Invalid PEM encoding")
+    return crypto.base64_decode(pem.view(start, end - start)) ! throw .key("Invalid PEM base64 encoding")
+}
+
+fn jwk_der_read(data: local &[u8], pos: uint, tag: u8) (uint, uint, uint) !Error {
+    if pos + 2 > data.length || data[pos] != tag : throw .key("Malformed DER key structure")
+    pos++
+    let first = data[pos++].to(uint)
+    let length = first
+    if first >= 0x80 {
+        let count = first & 0x7F
+        if count == 0 || count > 4 : throw .key("Malformed DER length")
+        length = 0
+        while count-- > 0 {
+            if pos >= data.length : throw .key("Truncated DER length")
+            length = (length << 8) | data[pos++].to(uint)
+        }
+    }
+    if length > data.length - pos : throw .key("Truncated DER element")
+    return (pos, length, pos + length)
+}
+
+fn jwk_der_read_uint_bytes(data: local &[u8], pos: uint) (String, uint) !Error {
+    let start, len, next = jwk_der_read(data, pos, 0x02) !>
+    if len == 0 : throw .key("Empty DER integer")
+    if (data[start] & 0x80) != 0 : throw .key("Unexpected negative DER integer")
+    let trim = start
+    let end = start + len
+    while trim + 1 < end && data[trim] == 0 : trim++
+    return (data.view(trim, end - trim).to_string(), next)
+}
+
+fn pad_fixed_width(bytes: local &[u8], size: uint) String !Error {
+    let start: uint = 0
+    while start < bytes.length && bytes[start] == 0 : start++
+    let len = bytes.length - start
+    if len > size : throw .key("Key scalar exceeds curve size")
+    let out = ByteBuffer.new(size)
+    let pad = size - len
+    while pad-- > 0 : out.write_byte(0)
+    out.write(bytes.view(start, len))
+    return out.into_string()
+}
+
+fn jwk_der_element(tag: u8, content: local &[u8]) String {
+    let out = ByteBuffer.new(content.length + 6)
+    out.write_byte(tag)
+    let length = content.length
+    if length < 0x80 {
+        out.write_byte(length.to(u8))
+    } else {
+        let count: uint = 0
+        let rest = length
+        while rest > 0 {
+            count++
+            rest = rest >> 8
+        }
+        out.write_byte((0x80 | count).to(u8))
+        while count-- > 0 : out.write_byte((length >> (count * 8)).to(u8))
+    }
+    out.write(content)
+    return out.into_string()
+}
+
+fn jwk_der_sequence(content: local &[u8]) String {
+    return jwk_der_element(0x30, content)
+}
+
+fn jwk_der_octet_string(content: local &[u8]) String {
+    return jwk_der_element(0x04, content)
+}
+
+fn jwk_der_bit_string(content: local &[u8]) String {
+    let out = ByteBuffer.new(content.length + 1)
+    out.write_byte(0)
+    out.write(content)
+    return jwk_der_element(0x03, out)
+}
+
+fn jwk_der_oid(body: local &[u8]) String {
+    return jwk_der_element(0x06, body)
+}
+
+fn jwk_der_integer(value: local &[u8]) String {
+    let start: uint = 0
+    while start + 1 < value.length && value[start] == 0 : start++
+    let out = ByteBuffer.new(value.length + 1)
+    if value.length == 0 || (value[start] & 0x80) != 0 : out.write_byte(0)
+    if value.length > 0 : out.write(value.view(start, value.length - start))
+    return jwk_der_element(0x02, out)
+}
+
+fn jwk_bytes(values: Array[u8]) String {
+    let out = ByteBuffer.new(values.length)
+    each values as v : out.write_byte(v)
+    return out.into_string()
+}
+
+fn jwk_oid_rsa_body() String {
+    return jwk_bytes(.{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01 })
+}
+
+fn jwk_oid_rsassa_pss_body() String {
+    return jwk_bytes(.{ 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A })
+}
+
+fn jwk_oid_ec_body() String {
+    return jwk_bytes(.{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01 })
+}
+
+fn jwk_oid_ed25519_body() String {
+    return jwk_bytes(.{ 0x2B, 0x65, 0x70 })
+}
+
+fn ec_oid_to_info(oid: local &[u8]) (String, uint) !Error {
+    if mem.equals(oid, jwk_bytes(.{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 })) : return ("P-256", 32)
+    if mem.equals(oid, jwk_bytes(.{ 0x2B, 0x81, 0x04, 0x00, 0x22 })) : return ("P-384", 48)
+    if mem.equals(oid, jwk_bytes(.{ 0x2B, 0x81, 0x04, 0x00, 0x23 })) : return ("P-521", 66)
+    throw .key("Unsupported elliptic curve OID")
+}
+
+fn ec_name_to_info(crv: String) (uint, String) !Error {
+    if crv == "P-256" : return (32, jwk_der_oid(jwk_bytes(.{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 })))
+    if crv == "P-384" : return (48, jwk_der_oid(jwk_bytes(.{ 0x2B, 0x81, 0x04, 0x00, 0x22 })))
+    if crv == "P-521" : return (66, jwk_der_oid(jwk_bytes(.{ 0x2B, 0x81, 0x04, 0x00, 0x23 })))
+    throw .key("Unsupported EC curve '" + crv + "'")
+}

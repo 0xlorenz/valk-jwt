@@ -1,0 +1,224 @@
+use jwt
+use valk.crypto
+use valk.json
+
+// Official RFC 7638 Section 3.1 test vector
+value RFC7638_RSA_JWK ("{\"kty\":\"RSA\",\"n\":\"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw\",\"e\":\"AQAB\",\"alg\":\"RS256\",\"kid\":\"2011-04-29\"}")
+value RFC7638_RSA_THUMBPRINT ("NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs")
+
+test "JWK: RFC 7638 thumbprints across RSA, EC, OKP, oct, and hash algorithms" {
+    // Official RFC 7638 Section 3.1 vector
+    let tp = jwt.jwk_thumbprint(RFC7638_RSA_JWK) !!
+    assert(tp == RFC7638_RSA_THUMBPRINT)
+
+    // Stack-buffer _in variant matches exactly
+    let buf: [u8 x 128] = @undefined
+    let n256 = jwt.jwk_thumbprint_in(RFC7638_RSA_JWK, &buf) !!
+    assert(n256 == 43)
+    assert((&buf[0 .. n256]).equals(RFC7638_RSA_THUMBPRINT))
+
+    // SHA-384 and SHA-512 thumbprints have expected base64url lengths (64 and 86)
+    let tp384 = jwt.jwk_thumbprint(RFC7638_RSA_JWK, crypto.HashAlgorithm.sha384) !!
+    let tp512 = jwt.jwk_thumbprint(RFC7638_RSA_JWK, crypto.HashAlgorithm.sha512) !!
+    assert(tp384.bytes == 64 && tp512.bytes == 86)
+
+    // Member order and extra fields do not change the thumbprint
+    let reordered = "{\"kid\":\"other\",\"use\":\"sig\",\"e\":\"AQAB\",\"n\":\"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw\",\"kty\":\"RSA\"}"
+    assert((jwt.jwk_thumbprint(reordered) !!) == RFC7638_RSA_THUMBPRINT)
+
+    // Public/private key thumbprint parity for RSA, EC (P-256/P-384/P-521), Ed25519
+    let rsa_priv = crypto.PrivateKey.from_pem(PY_RSA_PRIVATE) !!
+    let rsa_pub = crypto.PublicKey.from_pem(PY_RSA_PUBLIC) !!
+    assert((jwt.private_key_thumbprint(rsa_priv) !!) == (jwt.public_key_thumbprint(rsa_pub) !!))
+
+    let ec_curves = Array[crypto.Curve]{ crypto.Curve.p256, crypto.Curve.p384, crypto.Curve.p521 }
+    each ec_curves as crv {
+        let priv = crypto.PrivateKey.generate_ec(crv) !!
+        let pub = priv.public_key() !!
+        let pub_jwk = jwt.public_key_to_jwk(pub, "ec-kid") !!
+        let priv_jwk = jwt.private_key_to_jwk(priv, "ec-kid") !!
+        let t_pub = jwt.public_key_thumbprint(pub) !!
+        assert(t_pub == (jwt.private_key_thumbprint(priv) !!))
+        assert(t_pub == (jwt.jwk_thumbprint(pub_jwk) !!))
+        assert(t_pub == (jwt.jwk_thumbprint(priv_jwk) !!))
+    }
+
+    let ed_priv = crypto.PrivateKey.generate_ed25519() !!
+    let ed_pub = ed_priv.public_key() !!
+    let ed_tp = jwt.public_key_thumbprint(ed_pub) !!
+    assert(ed_tp == (jwt.private_key_thumbprint(ed_priv) !!))
+    assert(ed_tp == (jwt.jwk_thumbprint(jwt.private_key_to_jwk(ed_priv) !!) !!))
+
+    // Symmetric oct thumbprint matches secret_to_jwk thumbprint
+    let sec = "my-symmetric-signing-secret-32b!"
+    let oct_jwk = jwt.secret_to_jwk(sec, "s-1", jwt.Algorithm.hs256) !!
+    assert((jwt.secret_thumbprint(sec) !!) == (jwt.jwk_thumbprint(oct_jwk) !!))
+
+    // Error paths
+    let bad_json = false
+    jwt.jwk_thumbprint("{invalid") ! { bad_json = E is .syntax }
+    assert(bad_json)
+    let bad_kty = false
+    jwt.jwk_thumbprint("{\"kty\":\"UNKNOWN\"}") ! { bad_kty = E is .key }
+    assert(bad_kty)
+    let missing_n = false
+    jwt.jwk_thumbprint("{\"kty\":\"RSA\",\"e\":\"AQAB\"}") ! { missing_n = E is .key }
+    assert(missing_n)
+    let tiny: [u8 x 8] = @undefined
+    let small_buf = false
+    jwt.jwk_thumbprint_in(RFC7638_RSA_JWK, &tiny) ! { small_buf = E is .syntax }
+    assert(small_buf)
+    let empty_sec = false
+    jwt.secret_thumbprint("") ! { empty_sec = E is .key }
+    assert(empty_sec)
+}
+
+test "JWK: export and import round-trip for RSA, EC P-256/384/521, OKP Ed25519, and oct" {
+    let claims = json.from(Map[String]{ "sub" => "jwk-user" })
+
+    // RSA 2048 private & public round-trip (using PY_RSA_PRIVATE fixture + cross-checking PY_RS256)
+    let rsa_priv = crypto.PrivateKey.from_pem(PY_RSA_PRIVATE) !!
+    let rsa_pub = crypto.PublicKey.from_pem(PY_RSA_PUBLIC) !!
+    let rsa_priv_jwk = jwt.private_key_to_jwk(rsa_priv, "rsa-1", jwt.Algorithm.rs256) !!
+    let rsa_pub_jwk = jwt.public_key_to_jwk(rsa_pub, "rsa-1", jwt.Algorithm.rs256) !!
+    assert(rsa_priv_jwk.contains("\"kty\":\"RSA\"") && rsa_priv_jwk.contains("\"d\":\"") && rsa_priv_jwk.contains("\"qi\":\""))
+    assert(rsa_pub_jwk.contains("\"kty\":\"RSA\"") && !rsa_pub_jwk.contains("\"d\":"))
+
+    let rsa_priv_rt = jwt.private_key_from_jwk(rsa_priv_jwk) !!
+    let rsa_pub_rt = jwt.public_key_from_jwk(rsa_pub_jwk) !!
+    assert((jwt.verify(PY_RS256, rsa_pub_rt, .{ algorithm: jwt.Algorithm.rs256 }) !!).subject == "python")
+    let rsa_tok = jwt.sign(claims, rsa_priv_rt, jwt.Algorithm.ps256) !!
+    assert((jwt.verify(rsa_tok, rsa_pub, .{ algorithm: jwt.Algorithm.ps256 }) !!).subject == "jwk-user")
+
+    // EC P-256, P-384, P-521 round-trip
+    let ec_curves = Array[crypto.Curve]{ crypto.Curve.p256, crypto.Curve.p384, crypto.Curve.p521 }
+    let ec_algs = Array[jwt.Algorithm]{ jwt.Algorithm.es256, jwt.Algorithm.es384, jwt.Algorithm.es512 }
+    let i: uint = 0
+    while i < ec_curves.length {
+        let priv = crypto.PrivateKey.generate_ec(ec_curves[i]) !!
+        let pub = priv.public_key() !!
+        let priv_jwk = jwt.private_key_to_jwk(priv, "ec-k", ec_algs[i]) !!
+        let pub_jwk = jwt.public_key_to_jwk(pub, "ec-k", ec_algs[i]) !!
+        let priv_rt = jwt.private_key_from_jwk(priv_jwk) !!
+        let pub_rt = jwt.public_key_from_jwk(pub_jwk) !!
+        let tok = jwt.sign(claims, priv_rt, ec_algs[i]) !!
+        assert((jwt.verify(tok, pub_rt, .{ algorithm: ec_algs[i] }) !!).subject == "jwk-user")
+        assert((jwt.verify(tok, pub, .{ algorithm: ec_algs[i] }) !!).subject == "jwk-user")
+        i++
+    }
+
+    // OKP Ed25519 round-trip
+    let ed_priv = crypto.PrivateKey.generate_ed25519() !!
+    let ed_pub = ed_priv.public_key() !!
+    let ed_priv_jwk = jwt.private_key_to_jwk(ed_priv, "ed-k", jwt.Algorithm.eddsa) !!
+    let ed_pub_jwk = jwt.public_key_to_jwk(ed_pub, "ed-k", jwt.Algorithm.eddsa) !!
+    let ed_priv_rt = jwt.private_key_from_jwk(ed_priv_jwk) !!
+    let ed_pub_rt = jwt.public_key_from_jwk(ed_pub_jwk) !!
+    let ed_tok = jwt.sign(claims, ed_priv_rt, jwt.Algorithm.eddsa) !!
+    assert((jwt.verify(ed_tok, ed_pub_rt, .{ algorithm: jwt.Algorithm.eddsa }) !!).subject == "jwk-user")
+
+    // Symmetric oct round-trip
+    let raw_secret = "binary\x00secret\xffwith-bytes-32-long!!"
+    let oct_jwk = jwt.secret_to_jwk(raw_secret, "oct-1", jwt.Algorithm.hs384) !!
+    assert(oct_jwk.contains("\"kty\":\"oct\"") && oct_jwk.contains("\"alg\":\"HS384\""))
+    let oct_rt = jwt.secret_from_jwk(oct_jwk) !!
+    assert(oct_rt == raw_secret)
+
+    // Validation & error paths
+    let bad_alg_pub = false
+    jwt.public_key_to_jwk(ed_pub, "", jwt.Algorithm.hs256) ! { bad_alg_pub = E is .algorithm }
+    assert(bad_alg_pub)
+    let bad_fit_pub = false
+    jwt.public_key_to_jwk(ed_pub, "", jwt.Algorithm.rs256) ! { bad_fit_pub = E is .key }
+    assert(bad_fit_pub)
+    let bad_alg_oct = false
+    jwt.secret_to_jwk(raw_secret, "", jwt.Algorithm.rs256) ! { bad_alg_oct = E is .algorithm }
+    assert(bad_alg_oct)
+    let wrong_kty_oct = false
+    jwt.secret_from_jwk(ed_pub_jwk) ! { wrong_kty_oct = E is .key }
+    assert(wrong_kty_oct)
+
+    // Mismatched public x vs private d on OKP JWK is rejected
+    let other_ed = crypto.PrivateKey.generate_ed25519() !!
+    let j1 = json.decode(jwt.private_key_to_jwk(ed_priv) !!) !!
+    let j2 = json.decode(jwt.public_key_to_jwk(other_ed.public_key() !!) !!) !!
+    let tampered_okp = j1.set("x", j2.get("x")).encode()
+    let okp_mismatch = false
+    jwt.private_key_from_jwk(tampered_okp) ! { okp_mismatch = E is .key }
+    assert(okp_mismatch)
+}
+
+test "JWK: KeySet and SecretSet JWKS export/import, add_jwk, clone, and SecretSet alg pinning" {
+    let rsa = crypto.PrivateKey.from_pem(PY_RSA_PRIVATE) !!
+    let ec = crypto.PrivateKey.generate_ec(crypto.Curve.p256) !!
+    let ed = crypto.PrivateKey.generate_ed25519() !!
+
+    let ks = jwt.KeySet {}
+    ks.add_with_algorithm("rsa-1", rsa.public_key() !!, jwt.Algorithm.rs256)
+    ks.add("ec-1", ec.public_key() !!)
+    // add_jwk with no kid falls back to RFC 7638 thumbprint
+    let ed_jwk_no_kid = jwt.public_key_to_jwk(ed.public_key() !!) !!
+    let ed_kid = ks.add_jwk(ed_jwk_no_kid) !!
+    assert(ed_kid == (jwt.public_key_thumbprint(ed.public_key() !!) !!))
+    assert(ks.length == 3)
+
+    // KeySet.clone() is independent
+    let cloned = ks.clone()
+    assert(cloned.length == 3 && (cloned.algorithm_of("rsa-1") ?? "") == "RS256")
+    cloned.remove("ec-1")
+    assert(cloned.length == 2 && ks.length == 3)
+
+    // KeySet.to_jwks() -> KeySet.from_jwks() round-trip preserves all keys and algorithm pinning
+    let jwks_doc = ks.to_jwks() !!
+    let ks_rt = jwt.KeySet.from_jwks(jwks_doc) !!
+    assert(ks_rt.length == 3)
+    assert((ks_rt.algorithm_of("rsa-1") ?? "") == "RS256")
+    assert(!isset(ks_rt.algorithm_of("ec-1")))
+
+    let claims = json.from(Map[String]{ "sub" => "jwks-rt" })
+    let t_rsa = jwt.sign(claims, rsa, jwt.Algorithm.rs256, 300, "rsa-1") !!
+    let t_ec = jwt.sign(claims, ec, jwt.Algorithm.es256, 300, "ec-1") !!
+    let t_ed = jwt.sign(claims, ed, jwt.Algorithm.eddsa, 300, ed_kid) !!
+    assert((jwt.verify_with_keys(t_rsa, ks_rt, .{ algorithm: jwt.Algorithm.rs256 }) !!).subject == "jwks-rt")
+    assert((jwt.verify_with_keys(t_ec, ks_rt, .{ algorithm: jwt.Algorithm.es256 }) !!).subject == "jwks-rt")
+    assert((jwt.verify_with_keys(t_ed, ks_rt, .{ algorithm: jwt.Algorithm.eddsa }) !!).subject == "jwks-rt")
+    // Algorithm pinning survived the round-trip
+    let t_ps = jwt.sign(claims, rsa, jwt.Algorithm.ps256, 300, "rsa-1") !!
+    let pin_err = false
+    jwt.verify_with_keys(t_ps, ks_rt, .{ algorithm: jwt.Algorithm.ps256 }) ! { pin_err = E is .algorithm }
+    assert(pin_err)
+
+    // SecretSet: add_with_algorithm, add_jwk, to_jwks, from_jwks
+    let ss = jwt.SecretSet {}
+    ss.add_with_algorithm("s-256", "first-secret-for-hs256-32-bytes!", jwt.Algorithm.hs256)
+    let oct_no_kid = jwt.secret_to_jwk("second-secret-unpinned-32-bytes!") !!
+    let auto_sid = ss.add_jwk(oct_no_kid) !!
+    assert(auto_sid == (jwt.secret_thumbprint("second-secret-unpinned-32-bytes!") !!))
+
+    let oct_jwks = ss.to_jwks() !!
+    let ss_rt = jwt.SecretSet.from_jwks(oct_jwks) !!
+    assert(ss_rt.length == 2)
+    assert((ss_rt.algorithm_of("s-256") ?? "") == "HS256")
+    assert(!isset(ss_rt.algorithm_of(auto_sid)))
+
+    let ht_ok = jwt.encode(claims, "first-secret-for-hs256-32-bytes!", jwt.Algorithm.hs256, 300, "s-256")
+    assert((jwt.decode_with_secrets(ht_ok, ss_rt) !!).subject == "jwks-rt")
+    let ht_wrong_alg = jwt.encode(claims, "first-secret-for-hs256-32-bytes!", jwt.Algorithm.hs512, 300, "s-256")
+    let ss_pin_err = false
+    jwt.decode_with_secrets(ht_wrong_alg, ss_rt, .{ algorithm: jwt.Algorithm.hs512 }) ! { ss_pin_err = E is .algorithm }
+    assert(ss_pin_err)
+    let ss_pin_to_err = false
+    jwt.decode_with_secrets_to[Map[json.Value]](ht_wrong_alg, ss_rt, .{ algorithm: jwt.Algorithm.hs512 }) ! { ss_pin_to_err = E is .algorithm }
+    assert(ss_pin_to_err)
+
+    // SecretSet.from_jwks skips non-oct, missing kid, use != "sig", and key_ops without "verify"
+    let mixed_jwks = "{\"keys\":["
+        + "{\"kty\":\"oct\",\"kid\":\"good\",\"k\":\"c2VjcmV0\",\"use\":\"sig\",\"key_ops\":[\"verify\"]},"
+        + "{\"kty\":\"oct\",\"kid\":\"enc\",\"k\":\"c2VjcmV0\",\"use\":\"enc\"},"
+        + "{\"kty\":\"oct\",\"kid\":\"no-verify\",\"k\":\"c2VjcmV0\",\"key_ops\":[\"sign\"]},"
+        + "{\"kty\":\"oct\",\"k\":\"c2VjcmV0\"},"
+        + "{\"kty\":\"OKP\",\"kid\":\"ed-1\",\"crv\":\"Ed25519\",\"x\":\"EdtGj_j0LtN2jT66FEQmHZnIp2lViUs80MVk7qv06Io\"}"
+        + "]}"
+    let filtered = jwt.SecretSet.from_jwks(mixed_jwks) !!
+    assert(filtered.length == 1 && filtered.has("good"))
+}

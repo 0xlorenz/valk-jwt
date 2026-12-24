@@ -7,7 +7,7 @@ use valk.io
 value B64URL_ENCODE_CHUNK (384)
 value B64URL_DECODE_CHUNK (512)
 
-global b64url_encode_table: [u8 x 64] ({
+@shared b64url_encode_table: [u8 x 64] (.{
     'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
     'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
     'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
@@ -15,7 +15,7 @@ global b64url_encode_table: [u8 x 64] ({
 })
 
 // 256-byte ASCII lookup table: valid RFC 4648 base64url chars map to 0..63, all others to 0xFF.
-global b64url_decode_table: [u8 x 256] ({
+@shared b64url_decode_table: [u8 x 256] (.{
     // 0..15
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     // 16..31
@@ -104,6 +104,11 @@ global b64url_decode_table: [u8 x 256] ({
 
 /// Writes `data` encoded as unpadded base64url to `out` and returns the bytes written.
 + fn base64url_encode_into(data: local &[u8], out: io.Writer) uint !io.IoError {
+    if data.length == 0 : return 0
+    match out {
+        ByteBuffer as bb => return base64url_append(bb, data)
+        default => {}
+    }
     let buf: [u8 x 512] = @undefined
     let written: uint = 0
     let pos: uint = 0
@@ -130,10 +135,15 @@ global b64url_decode_table: [u8 x 256] ({
 + fn base64url_encode_bytes(data: local &[u8]) String {
     let needed = base64url_encoded_size(data.length)
     if needed == 0 : return ""
+    if needed <= 512 {
+        let stack: [u8 x 512] = @undefined
+        let n = base64url_encode_in(data, &stack)
+        return (&stack[0 .. n]).to_string()
+    }
     let buf = ByteBuffer.new(needed)
     buf.resize(needed)
     base64url_encode_in(data, buf)
-    return buf.to_string()
+    return buf.into_string()
 }
 
 // Appends base64url-encoded `data` directly into `buf` without intermediate allocations.
@@ -227,11 +237,46 @@ fn internal_base64url_decode_in(text: local &[u8], out: local mut &[u8], allow_p
     return internal_base64url_decode_in(text, out, true) !>
 }
 
+// Validates base64url length/padding and returns exact decoded byte count.
+fn validated_b64url_decoded_len(text: local &[u8], allow_padding: bool) uint !Error {
+    let len = text.length
+    if len == 0 : return 0
+    let padding: uint = 0
+    if allow_padding {
+        while padding < len && text[len - 1 - padding] == '=' {
+            padding++
+            if padding > 2 : throw .syntax("A part of the token is not valid base64url")
+        }
+        if padding > 0 && len % 4 != 0 {
+            throw .syntax("A part of the token is not valid base64url")
+        }
+    }
+    let data_len = len - padding
+    let left_over = data_len % 4
+    if left_over == 1 : throw .syntax("A part of the token is not valid base64url")
+    if padding == 1 && left_over != 3 : throw .syntax("A part of the token is not valid base64url")
+    if padding == 2 && left_over != 2 : throw .syntax("A part of the token is not valid base64url")
+    return (data_len / 4) * 3 + (left_over == 2 ? 1 : (left_over == 3 ? 2 : 0))
+}
+
 /// Decodes base64url (with or without valid `=` padding) and writes the bytes to `out`.
 ///
 /// Processes input in fixed 512-character blocks without heap allocation. Throws `StreamError.jwt`
 /// on invalid base64url syntax and `StreamError.io` when `out` fails.
 + fn base64url_decode_into(text: local &[u8], out: io.Writer) uint !StreamError {
+    if text.length == 0 : return 0
+    match out {
+        ByteBuffer as bb => {
+            let decoded_len = validated_b64url_decoded_len(text, true) ! throw .jwt(E)
+            if decoded_len == 0 : return 0
+            bb.reserve(decoded_len)
+            let spare = bb.view_spare(decoded_len)
+            let n = internal_base64url_decode_in(text, spare, true) ! throw .jwt(E)
+            bb.skip(n)
+            return n
+        }
+        default => {}
+    }
     let buf: [u8 x 384] = @undefined
     let written: uint = 0
     let pos: uint = 0
@@ -258,30 +303,45 @@ fn internal_base64url_decode_in(text: local &[u8], out: local mut &[u8], allow_p
 
 /// Decodes base64url bytes (with or without valid `=` padding) into a `String`.
 + fn base64url_decode_bytes(text: local &[u8]) String !Error {
-    let cap = base64url_decoded_size(text.length)
-    if cap == 0 {
-        // Still validate non-empty invalid inputs like "=" or "A"
-        let empty: [u8 x 1] = @undefined
-        internal_base64url_decode_in(text, &empty, true) !>
-        return ""
+    let decoded_len = validated_b64url_decoded_len(text, true) !>
+    if decoded_len == 0 : return ""
+    if decoded_len <= 512 {
+        let stack: [u8 x 512] = @undefined
+        let n = internal_base64url_decode_in(text, &stack, true) !>
+        return (&stack[0 .. n]).to_string()
     }
-    let buf = ByteBuffer.new(cap)
-    buf.resize(cap)
-    let n = internal_base64url_decode_in(text, buf, true) !>
-    return buf.range(0, n)
+    let buf = ByteBuffer.new(decoded_len)
+    buf.resize(decoded_len)
+    internal_base64url_decode_in(text, buf, true) !>
+    return buf.into_string()
+}
+
+// Strict unpadded JWT part decoder writing directly into `buf` without allocating a String.
+fn decode_part_into_buf(text: local &[u8], buf: ByteBuffer) !Error {
+    let decoded_len = validated_b64url_decoded_len(text, false) !>
+    buf.clear()
+    if decoded_len == 0 : return
+    buf.resize(decoded_len)
+    internal_base64url_decode_in(text, buf, false) !>
 }
 
 // Strict unpadded JWT part decoder returning a String (reusing `scratch` when provided).
 fn decode_part_bytes(text: local &[u8], scratch: ?ByteBuffer (null)) String !Error {
-    let cap = base64url_decoded_size(text.length)
-    if cap == 0 {
-        let empty: [u8 x 1] = @undefined
-        internal_base64url_decode_in(text, &empty, false) !>
-        return ""
+    let decoded_len = validated_b64url_decoded_len(text, false) !>
+    if decoded_len == 0 : return ""
+    if decoded_len <= 512 {
+        let stack: [u8 x 512] = @undefined
+        let n = internal_base64url_decode_in(text, &stack, false) !>
+        return (&stack[0 .. n]).to_string()
     }
-    let buf = scratch ?? ByteBuffer.new(cap)
-    buf.clear()
-    buf.resize(cap)
-    let n = internal_base64url_decode_in(text, buf, false) !>
-    return buf.range(0, n)
+    if isset(scratch) {
+        scratch.clear()
+        scratch.resize(decoded_len)
+        let n = internal_base64url_decode_in(text, scratch, false) !>
+        return scratch.range(0, n)
+    }
+    let buf = ByteBuffer.new(decoded_len)
+    buf.resize(decoded_len)
+    internal_base64url_decode_in(text, buf, false) !>
+    return buf.into_string()
 }

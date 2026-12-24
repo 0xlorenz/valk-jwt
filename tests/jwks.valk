@@ -15,12 +15,16 @@ class JwksServerState {
     fetches: uint (0)
     delay_ms: uint (0)
     cache_control: String ("")
+    etag: String ("")
+    last_custom_header: String ("")
+    not_modified_count: uint (0)
 
-    fn set_response(body: String, status: u16 (200), cache_control: String ("")) @threadsafe {
+    fn set_response(body: String, status: u16 (200), cache_control: String (""), etag: String ("")) @threadsafe {
         this.mutex.lock()
         this.body = body
         this.status = status
         this.cache_control = cache_control
+        this.etag = etag
         this.mutex.unlock()
     }
 
@@ -37,17 +41,45 @@ class JwksServerState {
         return count
     }
 
-    fn respond() http.Response @threadsafe {
+    fn get_last_custom_header() String @threadsafe {
+        this.mutex.lock()
+        let v = this.last_custom_header
+        this.mutex.unlock()
+        return v
+    }
+
+    fn get_not_modified_count() uint @threadsafe {
+        this.mutex.lock()
+        let c = this.not_modified_count
+        this.mutex.unlock()
+        return c
+    }
+
+    fn respond(req: http.Request) http.Response @threadsafe {
+        let req_headers = req.headers()
+        let custom = req_headers.get("x-jwks-auth") ! ""
+        let inm = req_headers.get("if-none-match") ! ""
         this.mutex.lock()
         this.fetches++
+        if custom.length > 0 : this.last_custom_header = custom
         let body = this.body
         let status = this.status
         let delay = this.delay_ms
         let cc = this.cache_control
+        let etag = this.etag
+        let is_304 = status == 200 && etag.length > 0 && inm == etag
+        if is_304 : this.not_modified_count++
         this.mutex.unlock()
         if delay > 0 : time.sleep_ms(delay)
+        if is_304 {
+            let res = http.Response.empty(304)
+            res.set_header("ETag", etag)
+            if cc.length > 0 : res.set_header("Cache-Control", cc)
+            return res
+        }
         let res = http.Response.json(body, status)
         if cc.length > 0 : res.set_header("Cache-Control", cc)
+        if etag.length > 0 : res.set_header("ETag", etag)
         return res
     }
 }
@@ -59,7 +91,7 @@ class JwksClaims {
 
 fn jwks_handler(state: atomic JwksServerState) atomic fn(http.Request)(http.Response) {
     return fn(req: http.Request) http.Response {
-        if req.path == "/jwks.json" : return state.respond()
+        if req.path == "/jwks.json" : return state.respond(req)
         return http.Response.empty(404)
     }
 }
@@ -392,6 +424,83 @@ test "JWKS client: pre-fetch validation, singleflight coroutines, multi-thread s
     cc_client.close()
 
     client.close()
+    server.request_shutdown(1000)
+    await running !!
+}
+
+test "JWKS client: custom headers, ETag/304, stale-while-revalidate, stale-if-error, invalidate" {
+    let state: atomic JwksServerState = .{}
+    state.set_response(JWKS_RSA_ONLY, 200, "public, max-age=1", "\"v1\"")
+    let server = http.Server.new("127.0.0.1", 19746, jwks_handler(state))
+    let running = co server.start(1)
+    time.sleep_ms(20)
+
+    // Custom headers + ETag / 304 Not Modified
+    let etag_client = jwt.JwksClient.new("http://127.0.0.1:19746/jwks.json", .{
+        cache_ttl_seconds: 1
+        min_refresh_seconds: 0
+        headers: .{ "X-Jwks-Auth" => "token-xyz" }
+    })
+    assert((etag_client.verify(PY_RS256, options_for(jwt.Algorithm.rs256)) !!).subject == "python")
+    assert(state.get_last_custom_header() == "token-xyz")
+    assert(state.fetch_count() == 1 && state.get_not_modified_count() == 0)
+
+    // Refresh sends If-None-Match: "v1" -> 304 Not Modified keeps keys usable
+    let set_304 = etag_client.refresh() !!
+    assert(set_304.length == 1 && state.get_not_modified_count() == 1)
+    assert((etag_client.verify(PY_RS256, options_for(jwt.Algorithm.rs256)) !!).subject == "python")
+
+    // invalidate() forces a fresh 200 fetch without If-None-Match
+    etag_client.invalidate()
+    let before_inv = state.fetch_count()
+    let before_304 = state.get_not_modified_count()
+    etag_client.keys() !!
+    assert(state.fetch_count() == before_inv + 1 && state.get_not_modified_count() == before_304)
+    etag_client.close()
+
+    // Stale-while-revalidate: serves cached key immediately past TTL while refreshing asynchronously
+    state.set_response(JWKS_RSA_ONLY, 200, "max-age=1, stale-while-revalidate=30", "")
+    let swr_client = jwt.JwksClient.new("http://127.0.0.1:19746/jwks.json", .{
+        cache_ttl_seconds: 300
+        min_refresh_seconds: 0
+        respect_cache_control: true
+    })
+    assert((swr_client.verify(PY_RS256, options_for(jwt.Algorithm.rs256)) !!).subject == "python")
+    let f_swr_start = state.fetch_count()
+
+    // Provider now serves RSA + Ed25519 with a 50ms delay
+    state.set_response(JWKS_RSA_AND_ED, 200, "max-age=60, stale-while-revalidate=30", "")
+    state.set_delay(50)
+    time.sleep_ms(1100)
+    // Past max-age=1, within stale-while-revalidate=30: returns immediately and kicks off background refresh
+    assert((swr_client.verify(PY_RS256, options_for(jwt.Algorithm.rs256)) !!).subject == "python")
+    time.sleep_ms(120)
+    assert(state.fetch_count() == f_swr_start + 1)
+    // Background refresh populated ed-1 in cache, so PY_EDDSA now verifies without another fetch
+    assert((swr_client.verify(PY_EDDSA, options_for(jwt.Algorithm.eddsa)) !!).subject == "python")
+    assert(state.fetch_count() == f_swr_start + 1)
+    swr_client.close()
+
+    // Stale-if-error: when server fails after TTL expires, verify/keys fall back to cached keys
+    state.set_delay(0)
+    state.set_response(JWKS_RSA_ONLY, 200, "", "")
+    let sie_client = jwt.JwksClient.new("http://127.0.0.1:19746/jwks.json", .{
+        cache_ttl_seconds: 1
+        stale_if_error_seconds: 30
+        min_refresh_seconds: 0
+    })
+    assert((sie_client.verify(PY_RS256, options_for(jwt.Algorithm.rs256)) !!).subject == "python")
+    state.set_response("down", 503, "", "")
+    time.sleep_ms(1100)
+    // verify() and keys() succeed using stale-if-error fallback
+    assert((sie_client.verify(PY_RS256, options_for(jwt.Algorithm.rs256)) !!).subject == "python")
+    assert((sie_client.keys() !!).length == 1)
+    // Explicit refresh() still reports the fetch error
+    let exp_refresh_err = false
+    sie_client.refresh() ! { exp_refresh_err = E is .fetch }
+    assert(exp_refresh_err)
+    sie_client.close()
+
     server.request_shutdown(1000)
     await running !!
 }

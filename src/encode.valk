@@ -65,7 +65,7 @@ use valk.io
     let payload_buf = ByteBuffer.new(128)
     write_signing_input_value(claims, options_to_build(options), payload_buf, token_buf) !>
     append_hmac_signature(token_buf, options.algorithm, secret)
-    return token_buf.to_string()
+    return token_buf.into_string()
 }
 
 /// Signs a class or struct of your own into a token with an HMAC secret and `EncodeOptions`.
@@ -83,7 +83,7 @@ use valk.io
         write_signing_input_value(json.from(claims), build, payload_buf, token_buf) !>
     }
     append_hmac_signature(token_buf, options.algorithm, secret)
-    return token_buf.to_string()
+    return token_buf.into_string()
 }
 
 /// Signs claims into an HMAC token directly into caller-provided `out` and returns bytes written.
@@ -98,14 +98,34 @@ use valk.io
     let payload_buf = ByteBuffer.new(128)
     let build = options_to_build(options)
     write_payload_json_value(claims, build, payload_buf) !>
+    return finish_hmac_in(payload_buf, build, secret, out) !>
+}
+
+/// Signs a class or struct of your own into an HMAC token directly into caller-provided `out`
+/// and returns bytes written.
++ fn encode_of_in(claims: $T, secret: local &[u8], out: local mut &[u8], options: EncodeOptions (.{})) uint !Error {
+    if !is_hmac(options.algorithm) {
+        throw .algorithm(algorithm_name(options.algorithm) + " signs with a private key, through sign")
+    }
+    if secret.length == 0 : throw .key("The secret to sign with is empty")
+    let payload_buf = ByteBuffer.new(128)
+    let build = options_to_build(options)
+    if !build.has_claim_overrides() {
+        write_payload_json_typed(claims, payload_buf) !>
+    } else {
+        write_payload_json_value(json.from(claims), build, payload_buf) !>
+    }
+    return finish_hmac_in(payload_buf, build, secret, out) !>
+}
+
+fn finish_hmac_in(payload_buf: ByteBuffer, build: BuildConfig, secret: local &[u8], out: local mut &[u8]) uint !Error {
     let header_b64 = encode_header_b64(build)
     let payload_b64_len = base64url_encoded_size(payload_buf.length)
-    let sig_b64_len = base64url_encoded_size(hmac_digest_size(options.algorithm))
+    let sig_b64_len = base64url_encoded_size(hmac_digest_size(build.algorithm))
     let total = header_b64.bytes + 1 + payload_b64_len + 1 + sig_b64_len
     if out.length < total {
         throw .syntax("Output buffer is too small for this token (" + out.length + " < " + total + ")")
     }
-    // Write header.payload directly into `out`
     let pos: uint = 0
     let i: uint = 0
     while i < header_b64.bytes {
@@ -114,9 +134,8 @@ use valk.io
     out[pos++] = '.'
     pos += base64url_encode_in(payload_buf, out.view(pos, payload_b64_len))
     let signing_len = pos
-    // Compute HMAC directly over `out[0 .. signing_len]` into a stack buffer
     let raw_mac: [u8 x 64] = @undefined
-    let mac_len = crypto.Hmac.sign_in(out.view(0, signing_len), hash_of(options.algorithm), secret, &raw_mac)
+    let mac_len = crypto.Hmac.sign_in(out.view(0, signing_len), hash_of(build.algorithm), secret, &raw_mac)
     out[pos++] = '.'
     pos += base64url_encode_in(&raw_mac[0 .. mac_len], out.view(pos, sig_b64_len))
     return pos
@@ -190,14 +209,14 @@ use valk.io
 + fn sign_with(claims: json.Value, key: crypto.PrivateKey, options: SignOptions (.{})) String !Error {
     let token_buf = ByteBuffer.new(512)
     sign_value_into_buf(claims, key, options, token_buf) !>
-    return token_buf.to_string()
+    return token_buf.into_string()
 }
 
 /// Signs a class or struct of your own into a token with a private key and full `SignOptions`.
 + fn sign_of_with(claims: $T, key: crypto.PrivateKey, options: SignOptions (.{})) String !Error {
     let token_buf = ByteBuffer.new(512)
     sign_typed_into_buf(claims, key, options, token_buf) !>
-    return token_buf.to_string()
+    return token_buf.into_string()
 }
 
 /// Signs claims with a private key and writes the resulting compact JWT to `out`.
@@ -443,12 +462,16 @@ fn write_signing_input_value(claims: json.Value, build: BuildConfig, payload_buf
     base64url_append(token_buf, payload_buf)
 }
 
-fn write_signing_input_typed(claims: $T, build: BuildConfig, payload_buf: ByteBuffer, token_buf: ByteBuffer) !Error {
+fn write_payload_json_typed(claims: $T, payload_buf: ByteBuffer) !Error {
     payload_buf.clear()
     json.encode_into(claims, payload_buf) ! {}
     if payload_buf.length == 0 || payload_buf[0] != '{' {
         throw .claim("The claims of a token must be a JSON object")
     }
+}
+
+fn write_signing_input_typed(claims: $T, build: BuildConfig, payload_buf: ByteBuffer, token_buf: ByteBuffer) !Error {
+    write_payload_json_typed(claims, payload_buf) !>
     let header_b64 = encode_header_b64(build)
     token_buf.clear()
     token_buf.write(header_b64)

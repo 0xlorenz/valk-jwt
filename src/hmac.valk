@@ -100,6 +100,47 @@ use valk.io
             typ: this.typ
         }
         write_payload_json_value(claims, build, this.payload_buf) !>
+        return this.finish_precomputed_in(out) !>
+    }
+
+    /// Signs a class or struct of your own directly into caller-provided `out` and returns bytes written.
+    + fn encode_of_in(claims: $T, out: local mut &[u8], expires_in_seconds: uint (0)) uint !Error {
+        if expires_in_seconds == 0 {
+            write_payload_json_typed(claims, this.payload_buf) !>
+            return this.finish_precomputed_in(out) !>
+        }
+        return this.encode_in(json.from(claims), out, expires_in_seconds) !>
+    }
+
+    /// Signs `claims` and writes the resulting compact JWT to `out`, returning bytes written.
+    + fn encode_into(claims: json.Value, out: io.Writer, expires_in_seconds: uint (0)) uint !StreamError {
+        let build = BuildConfig {
+            algorithm: this.algorithm
+            expires_in_seconds: expires_in_seconds
+            key_id: this.key_id
+            typ: this.typ
+        }
+        this.build_token_value(claims, build, true) ! throw .jwt(E)
+        io.write_all(out, this.token_buf) ! throw .io(E)
+        return this.token_buf.length
+    }
+
+    /// Signs a class or struct of your own and writes the resulting compact JWT to `out`.
+    + fn encode_of_into(claims: $T, out: io.Writer, expires_in_seconds: uint (0)) uint !StreamError {
+        if expires_in_seconds == 0 {
+            write_payload_json_typed(claims, this.payload_buf) ! throw .jwt(E)
+            this.token_buf.clear()
+            this.token_buf.write(this.default_header_b64)
+            this.token_buf.write_byte('.')
+            base64url_append(this.token_buf, this.payload_buf)
+            this.append_precomputed_mac()
+            io.write_all(out, this.token_buf) ! throw .io(E)
+            return this.token_buf.length
+        }
+        return this.encode_into(json.from(claims), out, expires_in_seconds) !>
+    }
+
+    fn finish_precomputed_in(out: local mut &[u8]) uint !Error {
         let header_b64 = this.default_header_b64
         let payload_b64_len = base64url_encoded_size(this.payload_buf.length)
         let sig_b64_len = base64url_encoded_size(hmac_digest_size(this.algorithm))
@@ -120,19 +161,6 @@ use valk.io
         out[pos++] = '.'
         pos += base64url_encode_in(&raw_mac[0 .. mac_len], out.view(pos, sig_b64_len))
         return pos
-    }
-
-    /// Signs `claims` and writes the resulting compact JWT to `out`, returning bytes written.
-    + fn encode_into(claims: json.Value, out: io.Writer, expires_in_seconds: uint (0)) uint !StreamError {
-        let build = BuildConfig {
-            algorithm: this.algorithm
-            expires_in_seconds: expires_in_seconds
-            key_id: this.key_id
-            typ: this.typ
-        }
-        this.build_token_value(claims, build, true) ! throw .jwt(E)
-        io.write_all(out, this.token_buf) ! throw .io(E)
-        return this.token_buf.length
     }
 
     /// Computes the raw HMAC digest of `signing_input` into `out` using the precomputed key

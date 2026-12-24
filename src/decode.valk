@@ -144,6 +144,25 @@ use valk.crypto
     return read_claims_bytes(token.view(dots.dot1 + 1, dots.dot2 - dots.dot1 - 1), header) !>
 }
 
+/// Reads a token's payload directly into `T` without checking its signature or claims.
+///
+/// Nothing returned by this function may be trusted until the token is verified.
++ fn decode_unverified_to[T](token: local &[u8], max_token_bytes: uint (DEFAULT_MAX_TOKEN_BYTES)) T !Error {
+    if max_token_bytes > 0 && token.length > max_token_bytes {
+        throw .syntax("Token exceeds the maximum allowed size of " + max_token_bytes + " bytes")
+    }
+    let dots = scan_token_dots(token) !>
+    let payload_slice = token.view(dots.dot1 + 1, dots.dot2 - dots.dot1 - 1)
+    let raw = decode_part_bytes(payload_slice) !>
+    let view = json.read(raw, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
+        throw .syntax("The claims of this token are not valid JSON")
+    }
+    if !view.is_object : throw .syntax("The claims of this token are not a JSON object")
+    return json.decode_to[T](raw, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
+        throw .claim("The claims of this token do not fit the type they were read into")
+    }
+}
+
 // Internal parsed token metadata (header parsed once; token slices are zero-copy views by dot index)
 class ParsedHeader {
     header: Header
@@ -153,26 +172,86 @@ class ParsedHeader {
 }
 
 fn build_header(value: json.Value) Header {
+    let crit = Array[String]{}
+    let raw_crit = value.get("crit")
+    if raw_crit.is_array {
+        each raw_crit.array as item {
+            let name = item.string_value() ! continue
+            crit.append(name)
+        }
+    }
     return Header {
         alg: value.get("alg").string_value() ! ""
         typ: value.get("typ").string_value() ! ""
         kid: value.get("kid").string_value() ! ""
         cty: value.get("cty").string_value() ! ""
+        jku: value.get("jku").string_value() ! ""
+        x5u: value.get("x5u").string_value() ! ""
+        x5t: value.get("x5t").string_value() ! ""
+        x5t_s256: value.get("x5t#S256").string_value() ! ""
+        crit: crit
         data: value
     }
 }
 
-// Checks token size, scans the 2 dots, parses header JSON once, rejects `crit`, and matches `alg`.
+// RFC 7515 §4.1.11: standard JWS/JWE header parameter names MUST NOT appear in `crit`.
+fn is_standard_jose_header(name: String) bool {
+    return name == "alg" || name == "jku" || name == "jwk" || name == "kid"
+        || name == "x5u" || name == "x5c" || name == "x5t" || name == "x5t#S256"
+        || name == "typ" || name == "cty" || name == "crit"
+}
+
+fn check_header_string_field(header_value: json.Value, name: String) !Error {
+    if header_value.has(name) && !header_value.get(name).is_string {
+        throw .syntax("The header parameter '" + name + "' must be a string")
+    }
+}
+
+fn check_crit_header(header_value: json.Value, options: Options) !Error {
+    if !header_value.has("crit") : return
+    let allowed = options.allowed_crit
+    if !isset(allowed) {
+        throw .syntax("This token names critical header extensions that are not supported")
+    }
+    let raw_crit = header_value.get("crit")
+    if !raw_crit.is_array || raw_crit.array.length == 0 {
+        throw .syntax("The 'crit' header parameter must be a non-empty array of strings")
+    }
+    let seen = Array[String]{}
+    each raw_crit.array as item {
+        let name = item.string_value() ! throw .syntax("The 'crit' header parameter must contain only strings")
+        if name.length == 0 : throw .syntax("The 'crit' header parameter must not contain empty names")
+        if is_standard_jose_header(name) {
+            throw .syntax("The 'crit' header parameter must not include standard JOSE header '" + name + "'")
+        }
+        if seen.contains(name) {
+            throw .syntax("The 'crit' header parameter contains duplicate entry '" + name + "'")
+        }
+        seen.append(name)
+        if !allowed.contains(name) {
+            throw .syntax("Unsupported critical header extension '" + name + "'")
+        }
+        if !header_value.has(name) {
+            throw .syntax("Critical header extension '" + name + "' is listed in 'crit' but absent from the header")
+        }
+    }
+}
+
+// Checks token size, scans the 2 dots, parses header JSON once, validates `crit` & field types, and matches `alg`.
 fn parse_header_for_options(token: local &[u8], options: Options, scratch: ?ByteBuffer (null)) ParsedHeader !Error {
     if options.max_token_bytes > 0 && token.length > options.max_token_bytes {
         throw .syntax("Token exceeds the maximum allowed size of " + options.max_token_bytes + " bytes")
     }
     let dots = scan_token_dots(token) !>
     let header_value = read_object_bytes(token.view(0, dots.dot1), "The header of this token is", scratch) !>
-    // RFC 7515: extensions marked critical must be understood, and this package knows none
-    if header_value.has("crit") {
-        throw .syntax("This token names critical header extensions that are not supported")
-    }
+    check_crit_header(header_value, options) !>
+    check_header_string_field(header_value, "typ") !>
+    check_header_string_field(header_value, "kid") !>
+    check_header_string_field(header_value, "cty") !>
+    check_header_string_field(header_value, "jku") !>
+    check_header_string_field(header_value, "x5u") !>
+    check_header_string_field(header_value, "x5t") !>
+    check_header_string_field(header_value, "x5t#S256") !>
     let header = build_header(header_value)
     let resolved = match_allowed_algorithm(header.alg, options) !>
     return ParsedHeader {
@@ -207,13 +286,13 @@ fn decode_hmac_signature(sig_slice: local &[u8], out: local mut &[u8]) uint !Err
 }
 
 // Verifies an RSA / ECDSA / EdDSA signature against `key`.
-fn verify_asymmetric_signature(token: local &[u8], parsed: ParsedHeader, key: crypto.PublicKey, options: Options) !Error {
+fn verify_asymmetric_signature(token: local &[u8], parsed: ParsedHeader, key: crypto.PublicKey, options: Options, scratch: ?ByteBuffer (null)) !Error {
     let algorithm = parsed.algorithm
     if !key_fits(algorithm, key.key_type(), key.bits(), options.allow_weak_rsa_keys) {
         throw .key("This key cannot check " + algorithm_name(algorithm) + " signatures")
     }
     let sig_slice = token.view(parsed.dot2 + 1, token.length - parsed.dot2 - 1)
-    let signature = decode_part_bytes(sig_slice) !>
+    let signature = decode_part_bytes(sig_slice, scratch) !>
     // JWS writes ECDSA signatures as r and s side by side; the key checks DER
     if is_ecdsa(algorithm) {
         let size = (ec_bits(algorithm) + 7) / 8
@@ -232,7 +311,15 @@ fn verify_asymmetric_signature(token: local &[u8], parsed: ParsedHeader, key: cr
 
 // A header or claims segment: unpadded base64url holding a JSON object within safe limits.
 fn read_object_bytes(text: local &[u8], what: String, scratch: ?ByteBuffer (null)) json.Value !Error {
-    let raw = decode_part_bytes(text, scratch) !>
+    if isset(scratch) {
+        decode_part_into_buf(text, scratch) !>
+        let value = json.decode(scratch, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
+            throw .syntax(what + " not valid JSON")
+        }
+        if !value.is_object : throw .syntax(what + " not a JSON object")
+        return value
+    }
+    let raw = decode_part_bytes(text) !>
     let value = json.decode(raw, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
         throw .syntax(what + " not valid JSON")
     }
@@ -243,6 +330,9 @@ fn read_object_bytes(text: local &[u8], what: String, scratch: ?ByteBuffer (null
 fn check_header_requirements(header: Header, options: Options) !Error {
     if options.required_type.length > 0 && !header.typ.equals_ignore_ascii_case(options.required_type) {
         throw .claim("This token has type '" + header.typ + "', not '" + options.required_type + "'")
+    }
+    if options.required_cty.length > 0 && !header.cty.equals_ignore_ascii_case(options.required_cty) {
+        throw .claim("This token has content type '" + header.cty + "', not '" + options.required_cty + "'")
     }
 }
 
@@ -259,7 +349,23 @@ fn accept_claims(token: local &[u8], parsed: ParsedHeader, options: Options, scr
 fn accept_to[T](token: local &[u8], parsed: ParsedHeader, options: Options, scratch: ?ByteBuffer (null)) T !Error {
     check_header_requirements(parsed.header, options) !>
     let payload_slice = token.view(parsed.dot1 + 1, parsed.dot2 - parsed.dot1 - 1)
-    let raw = decode_part_bytes(payload_slice, scratch) !>
+    if isset(options.validator) {
+        let claims = read_claims_bytes(payload_slice, parsed.header, scratch) !>
+        check_claims(claims, options) !>
+        return claims.to_type[T]() !>
+    }
+    if isset(scratch) {
+        decode_part_into_buf(payload_slice, scratch) !>
+        let view = json.read(scratch, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
+            throw .syntax("The claims of this token are not valid JSON")
+        }
+        if !view.is_object : throw .syntax("The claims of this token are not a JSON object")
+        check_claims_view(view, options) !>
+        return json.decode_to[T](scratch, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
+            throw .claim("The claims of this token do not fit the type they were read into")
+        }
+    }
+    let raw = decode_part_bytes(payload_slice) !>
     let view = json.read(raw, DEFAULT_MAX_JSON_DEPTH, 0, DEFAULT_MAX_JSON_ENTRIES) ! {
         throw .syntax("The claims of this token are not valid JSON")
     }
@@ -352,6 +458,7 @@ fn check_time_and_standard_claims(
     iat: ?float,
     issuer: String,
     subject: String,
+    jwt_id: String,
     audiences: Array[String],
     options: Options
 ) !Error {
@@ -387,6 +494,9 @@ fn check_time_and_standard_claims(
         throw .claim("This token has no 'iat', which is required here")
     }
 
+    if options.require_audience && audiences.length == 0 {
+        throw .claim("This token has no 'aud', which is required here")
+    }
     if options.audience.length > 0 && !audiences.contains(options.audience) {
         throw .claim("This token is for '" + audiences.join("', '") + "', not for '" + options.audience + "'")
     }
@@ -404,6 +514,9 @@ fn check_time_and_standard_claims(
         }
     }
 
+    if options.require_issuer && issuer.length == 0 {
+        throw .claim("This token has no 'iss', which is required here")
+    }
     if options.issuer.length > 0 && issuer != options.issuer {
         throw .claim("This token is from '" + issuer + "', not from '" + options.issuer + "'")
     }
@@ -412,8 +525,18 @@ fn check_time_and_standard_claims(
         throw .claim("This token is from '" + issuer + "', which is not an accepted issuer")
     }
 
+    if options.require_subject && subject.length == 0 {
+        throw .claim("This token has no 'sub', which is required here")
+    }
     if options.subject.length > 0 && subject != options.subject {
         throw .claim("This token is for subject '" + subject + "', not for '" + options.subject + "'")
+    }
+
+    if options.require_id && jwt_id.length == 0 {
+        throw .claim("This token has no 'jti', which is required here")
+    }
+    if options.id.length > 0 && jwt_id != options.id {
+        throw .claim("This token has id '" + jwt_id + "', not '" + options.id + "'")
     }
 }
 
@@ -426,7 +549,20 @@ fn check_claims(claims: Claims, options: Options) !Error {
     check_string_claim(data, "sub") !>
     check_string_claim(data, "jti") !>
     check_aud_claim(data) !>
-    check_time_and_standard_claims(exp, nbf, iat, claims.issuer, claims.subject, claims.audiences, options) !>
+    check_time_and_standard_claims(exp, nbf, iat, claims.issuer, claims.subject, claims.id, claims.audiences, options) !>
+    let req_claims = options.required_claims
+    if isset(req_claims) {
+        each req_claims as name {
+            if !data.has(name) || data.get(name).is_null {
+                throw .claim("This token is missing required claim '" + name + "'")
+            }
+        }
+    }
+    let validator = options.validator
+    if isset(validator) {
+        let err = validator(claims)
+        if isset(err) : throw .claim(err)
+    }
 }
 
 fn check_claims_view(view: json.View, options: Options) !Error {
@@ -442,8 +578,9 @@ fn check_claims_view(view: json.View, options: Options) !Error {
     if view.has("sub") {
         subject = view.get("sub").string_value() ! throw .claim("The 'sub' of this token is not a string")
     }
-    if view.has("jti") && !view.get("jti").is_string {
-        throw .claim("The 'jti' of this token is not a string")
+    let jwt_id = ""
+    if view.has("jti") {
+        jwt_id = view.get("jti").string_value() ! throw .claim("The 'jti' of this token is not a string")
     }
 
     let audiences = Array[String]{}
@@ -462,5 +599,13 @@ fn check_claims_view(view: json.View, options: Options) !Error {
         }
     }
 
-    check_time_and_standard_claims(exp, nbf, iat, issuer, subject, audiences, options) !>
+    check_time_and_standard_claims(exp, nbf, iat, issuer, subject, jwt_id, audiences, options) !>
+    let req_claims = options.required_claims
+    if isset(req_claims) {
+        each req_claims as name {
+            if !view.has(name) || view.get(name).is_null {
+                throw .claim("This token is missing required claim '" + name + "'")
+            }
+        }
+    }
 }

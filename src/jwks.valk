@@ -27,6 +27,17 @@ use valk.time
     /// Upper bound in seconds when `respect_cache_control` is `true` (default `86_400`; `0`
     /// disables the upper clamp).
     + max_cache_ttl_seconds: uint (86_400)
+    /// Extra seconds past TTL during which cached keys are served immediately while a background
+    /// refresh runs asynchronously (default `0`, disabled). When `respect_cache_control` is
+    /// `true`, `Cache-Control: stale-while-revalidate=N` overrides this value.
+    + stale_while_revalidate_seconds: uint (0)
+    /// Extra seconds past TTL during which cached keys may be served as fallback if a refresh
+    /// fails (default `0`, disabled). When `respect_cache_control` is `true`,
+    /// `Cache-Control: stale-if-error=N` overrides this value.
+    + stale_if_error_seconds: uint (0)
+    /// Optional custom HTTP headers sent with JWKS requests (such as `User-Agent` or
+    /// `Authorization`). Merged onto `http_options.headers` when both are set.
+    + headers: ?Map[String] (null)
     /// Extra `valk.http.Options` for fetching the JWKS endpoint (such as custom TLS certificates
     /// or request headers). Distinct from `jwt.Options`.
     + http_options: ?http.Options (null)
@@ -40,24 +51,24 @@ class LocalJwksEntry {
     keyset: KeySet
 }
 
-// Per-thread parsed KeySet cache keyed by client ID. Keeps `crypto.PublicKey` objects local to
-// each OS thread's GC heap while sharing the validated JWKS JSON and refresh state across threads.
+// Per-thread parsed KeySet cache keyed by client ID string. Keeps `crypto.PublicKey` objects local
+// to each OS thread's GC heap while sharing the validated JWKS JSON and refresh state across threads.
 global jwks_local_cache: Map[LocalJwksEntry] (.{})
 value JWKS_LOCAL_CACHE_MAX (64)
 
-fn local_cache_get(client_id: uint, gen: uint) ?KeySet {
-    let entry = jwks_local_cache.get(client_id.to_string()) ! null
+fn local_cache_get(id_key: String, gen: uint) ?KeySet {
+    let entry = jwks_local_cache.get(id_key) ! null
     if isset(entry) && entry.gen == gen : return entry.keyset
     return null
 }
 
-fn local_cache_put(client_id: uint, gen: uint, keyset: KeySet) {
+fn local_cache_put(id_key: String, gen: uint, keyset: KeySet) {
     if jwks_local_cache.length >= JWKS_LOCAL_CACHE_MAX : jwks_local_cache.clear()
-    jwks_local_cache.set(client_id.to_string(), LocalJwksEntry { gen: gen, keyset: keyset })
+    jwks_local_cache.set(id_key, LocalJwksEntry { gen: gen, keyset: keyset })
 }
 
-fn local_cache_remove(client_id: uint) {
-    jwks_local_cache.remove(client_id.to_string())
+fn local_cache_remove(id_key: String) {
+    jwks_local_cache.remove(id_key)
 }
 
 // Cloneable concrete subset of `http.Options` stored safely inside `JwksState`
@@ -181,12 +192,18 @@ class JwksFetchConfig {
     url: String
     timeout_ms: uint
     max_response_bytes: uint
-    http_config: ?JwksHttpConfig
+    extra_headers: ?Map[String] (null)
+    http_config: ?JwksHttpConfig (null)
+    if_none_match: ?String (null)
+    if_modified_since: ?String (null)
 }
 
 class JwksCacheSnapshot {
     fresh: bool (false)
+    stale_swr: bool (false)
+    stale_sie: bool (false)
     can_refresh: bool (false)
+    refreshing: bool (false)
     gen: uint (0)
     data_gen: uint (0)
     jwks_body: ?String (null)
@@ -201,11 +218,18 @@ class JwksState {
     respect_cache_control: bool
     min_cache_ttl_seconds: uint
     max_cache_ttl_seconds: uint
+    stale_while_revalidate_seconds: uint
+    stale_if_error_seconds: uint
+    extra_headers: ?Map[String] (null)
     http_config: ?JwksHttpConfig (null)
     cached_jwks: ?String (null)
+    etag: ?String (null)
+    last_modified: ?String (null)
     data_gen: uint (0)
     fetched_at_ms: uint (0)
     effective_ttl_seconds: uint (0)
+    effective_swr_seconds: uint (0)
+    effective_sie_seconds: uint (0)
     has_attempt: bool (false)
     last_attempt_ms: uint (0)
     refreshing: bool (false)
@@ -213,11 +237,27 @@ class JwksState {
     last_error: ?Error (null)
     waiters: Array[sync.Waker] (.{})
 
+    fn elapsed_seconds() uint {
+        let now = time.mono_ms()
+        if now < this.fetched_at_ms : return 0
+        return (now - this.fetched_at_ms) / 1000
+    }
+
     fn cache_is_fresh() bool {
         if !isset(this.cached_jwks) || this.effective_ttl_seconds == 0 : return false
-        let now = time.mono_ms()
-        if now < this.fetched_at_ms : return true
-        return (now - this.fetched_at_ms) / 1000 < this.effective_ttl_seconds
+        return this.elapsed_seconds() < this.effective_ttl_seconds
+    }
+
+    fn cache_within_swr() bool {
+        if !isset(this.cached_jwks) || this.effective_swr_seconds == 0 : return false
+        let limit = this.effective_ttl_seconds.checked_add(this.effective_swr_seconds) ! uint.$max
+        return this.elapsed_seconds() < limit
+    }
+
+    fn cache_within_sie() bool {
+        if !isset(this.cached_jwks) || this.effective_sie_seconds == 0 : return false
+        let limit = this.effective_ttl_seconds.checked_add(this.effective_sie_seconds) ! uint.$max
+        return this.elapsed_seconds() < limit
     }
 
     fn can_refresh() bool {
@@ -226,15 +266,35 @@ class JwksState {
         if now < this.last_attempt_ms : return false
         return (now - this.last_attempt_ms) / 1000 >= this.min_refresh_seconds
     }
+
+    fn apply_cache_control(cache_control: ?String) {
+        this.effective_ttl_seconds = this.cache_ttl_seconds
+        this.effective_swr_seconds = this.stale_while_revalidate_seconds
+        this.effective_sie_seconds = this.stale_if_error_seconds
+        if !this.respect_cache_control || !isset(cache_control) : return
+        let dirs = parse_cache_control(cache_control)
+        let ma = dirs.max_age
+        if isset(ma) {
+            let ttl = ma
+            if ttl < this.min_cache_ttl_seconds : ttl = this.min_cache_ttl_seconds
+            if this.max_cache_ttl_seconds > 0 && ttl > this.max_cache_ttl_seconds : ttl = this.max_cache_ttl_seconds
+            this.effective_ttl_seconds = ttl
+        }
+        let swr = dirs.stale_while_revalidate
+        if isset(swr) : this.effective_swr_seconds = swr
+        let sie = dirs.stale_if_error
+        if isset(sie) : this.effective_sie_seconds = sie
+    }
 }
 
 /// Fetches, caches and refreshes a provider's JWKS document for verifying OAuth and OpenID
 /// Connect tokens.
 ///
 /// Keys are cached for `JwksOptions.cache_ttl_seconds` (or per `Cache-Control` when
-/// `respect_cache_control` is enabled). Concurrent callers arriving during a cold start, cache
-/// expiry, or unknown-`kid` rotation coalesce onto a single in-flight HTTP fetch so the JWKS
-/// endpoint is never stampeded.
+/// `respect_cache_control` is enabled), with optional stale-while-revalidate, stale-if-error,
+/// and conditional HTTP (`ETag` / `Last-Modified` / `304 Not Modified`) support. Concurrent
+/// callers arriving during a cold start, cache expiry, or unknown-`kid` rotation coalesce onto a
+/// single in-flight HTTP fetch so the JWKS endpoint is never stampeded.
 ///
 /// A `JwksClient` is thread-safe (`$atomic`) and can be shared across both coroutines and
 /// multi-worker `http.Server` threads.
@@ -246,7 +306,7 @@ class JwksState {
 + class JwksClient $atomic {
     /// The JWKS endpoint URL.
     ~ url: String
-    - id: uint
+    - id_key: String
     - state: core.Lock[JwksState]
 
     /// Creates a client for the JWKS document at `url`. Nothing is fetched until `keys`,
@@ -255,6 +315,9 @@ class JwksState {
         let http_cfg: ?JwksHttpConfig = null
         let raw_http = options.http_options
         if isset(raw_http) : http_cfg = JwksHttpConfig.from_http_options(raw_http)
+        let extra_hdrs: ?Map[String] = null
+        let raw_hdrs = options.headers
+        if isset(raw_hdrs) : extra_hdrs = raw_hdrs.clone()
         let state = JwksState {
             url: url
             cache_ttl_seconds: options.cache_ttl_seconds
@@ -264,26 +327,44 @@ class JwksState {
             respect_cache_control: options.respect_cache_control
             min_cache_ttl_seconds: options.min_cache_ttl_seconds
             max_cache_ttl_seconds: options.max_cache_ttl_seconds
+            stale_while_revalidate_seconds: options.stale_while_revalidate_seconds
+            stale_if_error_seconds: options.stale_if_error_seconds
+            extra_headers: extra_hdrs
             http_config: http_cfg
             effective_ttl_seconds: options.cache_ttl_seconds
+            effective_swr_seconds: options.stale_while_revalidate_seconds
+            effective_sie_seconds: options.stale_if_error_seconds
         }
         let cid = atomic(jwks_next_client_id + 1) + 1
         return JwksClient {
             url: url
-            id: cid
+            id_key: cid.to_string()
             state: core.Lock[JwksState].new(state) ! panic("Failed to initialize JwksClient lock")
         }
     }
 
-    /// Returns a fresh `KeySet` copy from the cache when within TTL, or fetches a fresh copy with
-    /// `refresh`. Concurrent callers coalesce onto a single HTTP fetch.
+    /// Returns a `KeySet` copy from the cache when within TTL (or stale-while-revalidate window),
+    /// or fetches a fresh copy with `refresh`. Concurrent callers coalesce onto a single HTTP fetch.
     + fn keys() KeySet !Error @threadsafe {
         let snap = this.cache_snapshot()
         if snap.fresh {
             let body = snap.jwks_body
-            if isset(body) : return KeySet.from_jwks(body) !>
+            if isset(body) : return (this.get_or_parse_local(snap.data_gen, body) !>).clone()
         }
-        let set, _ = this.refresh_coalesced(false, snap.gen, true) !>
+        if snap.stale_swr {
+            let body = snap.jwks_body
+            if isset(body) {
+                if !snap.refreshing && snap.can_refresh : co this.background_refresh(snap.gen)
+                return (this.get_or_parse_local(snap.data_gen, body) !>).clone()
+            }
+        }
+        let set, _ = this.refresh_coalesced(false, snap.gen, true) ! {
+            if snap.stale_sie {
+                let body = snap.jwks_body
+                if isset(body) : return (this.get_or_parse_local(snap.data_gen, body) !>).clone()
+            }
+            throw E
+        }
         return set
     }
 
@@ -298,12 +379,24 @@ class JwksState {
         return set
     }
 
+    /// Invalidates the cached JWKS document so the next `keys` or `verify` call fetches fresh keys.
+    + fn invalidate() @threadsafe {
+        lock this.state as s {
+            s.cached_jwks = null
+            s.etag = null
+            s.last_modified = null
+            s.fetched_at_ms = 0
+            s.data_gen++
+        }
+        local_cache_remove(this.id_key)
+    }
+
     /// Verifies `token` against the JWKS keys, as `verify_with_keys` does.
     ///
     /// Validates token syntax, size limit, expected algorithm, and `kid` before issuing any HTTP
-    /// fetch. Uses the cached `KeySet` while fresh; if the token's `kid` is missing from a cached
-    /// set and `min_refresh_seconds` have elapsed since the last fetch attempt, refreshes once
-    /// (coalescing concurrent refreshes) and re-verifies.
+    /// fetch. Uses the cached `KeySet` while fresh (or within `stale_while_revalidate_seconds`);
+    /// if the token's `kid` is missing from a cached set and `min_refresh_seconds` have elapsed
+    /// since the last fetch attempt, refreshes once (coalescing concurrent refreshes) and re-verifies.
     + fn verify(token: String, options: Options) Claims !Error @threadsafe {
         return this.verify_bytes(token, options) !>
     }
@@ -345,27 +438,37 @@ class JwksState {
 
     /// Releases the calling thread's cached key set for this client.
     + fn close() @threadsafe {
-        local_cache_remove(this.id)
+        local_cache_remove(this.id_key)
+    }
+
+    fn background_refresh(seen_gen: uint) @threadsafe {
+        this.refresh_coalesced(true, seen_gen, false) ! {}
     }
 
     fn cache_snapshot() JwksCacheSnapshot @threadsafe {
         lock this.state as s {
             let fresh = s.cache_is_fresh()
+            let stale_swr = !fresh && s.cache_within_swr()
+            let stale_sie = !fresh && s.cache_within_sie()
+            let include_body = fresh || stale_swr || stale_sie
             return JwksCacheSnapshot {
                 fresh: fresh
+                stale_swr: stale_swr
+                stale_sie: stale_sie
                 can_refresh: s.can_refresh()
+                refreshing: s.refreshing
                 gen: s.refresh_gen
                 data_gen: s.data_gen
-                jwks_body: fresh ? s.cached_jwks : null
+                jwks_body: include_body ? s.cached_jwks : null
             }
         }
     }
 
     fn get_or_parse_local(data_gen: uint, jwks_body: String) KeySet !Error @threadsafe {
-        let local_set = local_cache_get(this.id, data_gen)
+        let local_set = local_cache_get(this.id_key, data_gen)
         if isset(local_set) : return local_set
         let parsed = KeySet.from_jwks(jwks_body) !>
-        local_cache_put(this.id, data_gen, parsed)
+        local_cache_put(this.id_key, data_gen, parsed)
         return parsed
     }
 
@@ -373,12 +476,17 @@ class JwksState {
     // refreshing once (coalesced) on cold/expired cache or unknown `kid` when permitted.
     fn resolve_key(id: String) (crypto.PublicKey, String) !Error @threadsafe {
         let snap = this.cache_snapshot()
-        if snap.fresh {
+        if snap.fresh || snap.stale_swr {
             let body = snap.jwks_body
             if isset(body) {
                 let set = this.get_or_parse_local(snap.data_gen, body) !>
                 let found = set.get(id)
-                if isset(found) : return (found, set.algorithm_of(id) ?? "")
+                if isset(found) {
+                    if snap.stale_swr && !snap.refreshing && snap.can_refresh {
+                        co this.background_refresh(snap.gen)
+                    }
+                    return (found, set.algorithm_of(id) ?? "")
+                }
             }
             if !snap.can_refresh {
                 throw .key("No key with id '" + id + "' in the key set")
@@ -388,14 +496,25 @@ class JwksState {
             return (key, refreshed.algorithm_of(id) ?? "")
         }
 
-        let fetched, _ = this.refresh_coalesced(false, snap.gen, false) !>
+        let fetched, _ = this.refresh_coalesced(false, snap.gen, false) ! {
+            if snap.stale_sie {
+                let body = snap.jwks_body
+                if isset(body) {
+                    let set = this.get_or_parse_local(snap.data_gen, body) !>
+                    let found = set.get(id)
+                    if isset(found) : return (found, set.algorithm_of(id) ?? "")
+                    throw .key("No key with id '" + id + "' in the key set")
+                }
+            }
+            throw E
+        }
         let key = fetched.get(id) ?? throw .key("No key with id '" + id + "' in the key set")
         return (key, fetched.algorithm_of(id) ?? "")
     }
 
     // Singleflight refresh: only one caller executes HTTP GET at a time; concurrent callers
     // suspend on a `sync.Waker` and share the completed result or error.
-    // When `fresh_copy` is true, returns a newly parsed KeySet (for public `keys()`/`refresh()`);
+    // When `fresh_copy` is true, returns a cloned KeySet (for public `keys()`/`refresh()`);
     // otherwise uses/populates the thread-local cache for fast lock-free verification.
     fn refresh_coalesced(force: bool, seen_gen: uint, fresh_copy: bool) (KeySet, uint) !Error @threadsafe {
         let leader = false
@@ -415,7 +534,7 @@ class JwksState {
                 immediate_body = s.cached_jwks
                 immediate_data_gen = s.data_gen
             } else if force && seen_gen > 0 && s.refresh_gen != seen_gen && s.cache_is_fresh() {
-                // Another unknown-kid refresh already completed while we waited
+                // Another unknown-kid or SWR refresh already completed while we waited
                 immediate_body = s.cached_jwks
                 immediate_data_gen = s.data_gen
             } else {
@@ -427,14 +546,17 @@ class JwksState {
                     url: s.url
                     timeout_ms: s.timeout_ms
                     max_response_bytes: s.max_response_bytes
+                    extra_headers: clone s.extra_headers
                     http_config: clone s.http_config
+                    if_none_match: isset(s.cached_jwks) ? s.etag : null
+                    if_modified_since: isset(s.cached_jwks) ? s.last_modified : null
                 }
             }
         }
 
         if isset(immediate_body) {
-            let set = fresh_copy ? (KeySet.from_jwks(immediate_body) !>) : (this.get_or_parse_local(immediate_data_gen, immediate_body) !>)
-            return (set, immediate_data_gen)
+            let local_set = this.get_or_parse_local(immediate_data_gen, immediate_body) !>
+            return (fresh_copy ? local_set.clone() : local_set, immediate_data_gen)
         }
 
         if !leader {
@@ -460,8 +582,8 @@ class JwksState {
                 if done {
                     if isset(err) : throw err
                     if isset(body) {
-                        let set = fresh_copy ? (KeySet.from_jwks(body) !>) : (this.get_or_parse_local(data_gen, body) !>)
-                        return (set, data_gen)
+                        let local_set = this.get_or_parse_local(data_gen, body) !>
+                        return (fresh_copy ? local_set.clone() : local_set, data_gen)
                     }
                     throw .fetch("Failed to fetch JWKS from '" + this.url + "'")
                 }
@@ -474,25 +596,37 @@ class JwksState {
         let fetched_set = outcome.set
         let fetched_body = outcome.body
         let fetched_cc = outcome.cache_control
+        let fetched_etag = outcome.etag
+        let fetched_lm = outcome.last_modified
+        let not_modified = outcome.not_modified
         let fetch_err = outcome.err
 
         let to_wake: ?Array[sync.Waker] = null
         let new_data_gen: uint = 0
+        let final_body: ?String = null
         lock this.state as s {
-            if isset(fetched_set) && isset(fetched_body) {
+            if not_modified && isset(s.cached_jwks) {
+                new_data_gen = s.data_gen
+                final_body = s.cached_jwks
+                s.fetched_at_ms = time.mono_ms()
+                if isset(fetched_etag) : s.etag = fetched_etag
+                if isset(fetched_lm) : s.last_modified = fetched_lm
+                s.apply_cache_control(fetched_cc)
+                s.last_error = null
+            } else if isset(fetched_set) && isset(fetched_body) {
                 s.cached_jwks = fetched_body
+                s.etag = fetched_etag
+                s.last_modified = fetched_lm
                 s.data_gen++
                 new_data_gen = s.data_gen
+                final_body = fetched_body
                 s.fetched_at_ms = time.mono_ms()
-                s.effective_ttl_seconds = compute_effective_ttl(
-                    s.cache_ttl_seconds,
-                    s.respect_cache_control,
-                    s.min_cache_ttl_seconds,
-                    s.max_cache_ttl_seconds,
-                    fetched_cc
-                )
+                s.apply_cache_control(fetched_cc)
                 s.last_error = null
             } else {
+                if not_modified && !isset(fetch_err) {
+                    fetch_err = .fetch("JWKS endpoint '" + this.url + "' returned HTTP 304 without a cached document")
+                }
                 s.last_error = fetch_err
             }
             s.refreshing = false
@@ -509,9 +643,12 @@ class JwksState {
 
         if isset(fetch_err) : throw fetch_err
         if isset(fetched_set) && isset(fetched_body) {
-            local_cache_put(this.id, new_data_gen, fetched_set)
-            let ret = fresh_copy ? (KeySet.from_jwks(fetched_body) !>) : fetched_set
-            return (ret, new_data_gen)
+            local_cache_put(this.id_key, new_data_gen, fetched_set)
+            return (fresh_copy ? fetched_set.clone() : fetched_set, new_data_gen)
+        }
+        if isset(final_body) {
+            let local_set = this.get_or_parse_local(new_data_gen, final_body) !>
+            return (fresh_copy ? local_set.clone() : local_set, new_data_gen)
         }
         throw .fetch("Failed to fetch JWKS from '" + this.url + "'")
     }
@@ -521,6 +658,9 @@ class JwksFetchOutcome {
     set: ?KeySet (null)
     body: ?String (null)
     cache_control: ?String (null)
+    etag: ?String (null)
+    last_modified: ?String (null)
+    not_modified: bool (false)
     err: ?Error (null)
 }
 
@@ -528,13 +668,23 @@ fn fetch_jwks_outcome(cfg: JwksFetchConfig) JwksFetchOutcome {
     let res = fetch_jwks_once(cfg) ! {
         return JwksFetchOutcome { err: E }
     }
-    return JwksFetchOutcome { set: res.set, body: res.body, cache_control: res.cache_control }
+    return JwksFetchOutcome {
+        set: res.set
+        body: res.body
+        cache_control: res.cache_control
+        etag: res.etag
+        last_modified: res.last_modified
+        not_modified: res.not_modified
+    }
 }
 
 class JwksFetchResult {
-    set: KeySet
-    body: String
-    cache_control: ?String
+    set: ?KeySet (null)
+    body: ?String (null)
+    cache_control: ?String (null)
+    etag: ?String (null)
+    last_modified: ?String (null)
+    not_modified: bool (false)
 }
 
 fn fetch_jwks_once(cfg: JwksFetchConfig) JwksFetchResult !Error {
@@ -548,8 +698,37 @@ fn fetch_jwks_once(cfg: JwksFetchConfig) JwksFetchResult !Error {
             req_opts.max_response_body_size = cfg.max_response_bytes
         }
     }
+    let extra = cfg.extra_headers
+    let inm = cfg.if_none_match
+    let ims = cfg.if_modified_since
+    if isset(extra) || isset(inm) || isset(ims) {
+        let hdrs = req_opts.headers ?? http.Headers {}
+        if isset(extra) {
+            each extra as v, k {
+                hdrs.set(k, v)
+            }
+        }
+        if isset(inm) && !hdrs.has("if-none-match") {
+            hdrs.set("If-None-Match", inm)
+        }
+        if isset(ims) && !hdrs.has("if-modified-since") {
+            hdrs.set("If-Modified-Since", ims)
+        }
+        req_opts.headers = hdrs
+    }
     let res = http.get(cfg.url, req_opts) ! {
         throw .fetch("Failed to fetch JWKS from '" + cfg.url + "'")
+    }
+    let cc = res.headers.get("cache-control") ! null
+    let etag = res.headers.get("etag") ! null
+    let lm = res.headers.get("last-modified") ! null
+    if res.status == 304 {
+        return JwksFetchResult {
+            cache_control: cc
+            etag: etag
+            last_modified: lm
+            not_modified: true
+        }
     }
     if res.status < 200 || res.status > 299 {
         throw .fetch("JWKS endpoint '" + cfg.url + "' returned HTTP " + res.status)
@@ -558,37 +737,36 @@ fn fetch_jwks_once(cfg: JwksFetchConfig) JwksFetchResult !Error {
         throw .fetch("JWKS response from '" + cfg.url + "' exceeds maximum allowed size of " + cfg.max_response_bytes + " bytes")
     }
     let set = KeySet.from_jwks(res.body) !>
-    let cc = res.headers.get("cache-control") ! null
-    return JwksFetchResult { set: set, body: res.body, cache_control: cc }
+    return JwksFetchResult {
+        set: set
+        body: res.body
+        cache_control: cc
+        etag: etag
+        last_modified: lm
+    }
 }
 
-fn compute_effective_ttl(
-    default_ttl: uint,
-    respect_cc: bool,
-    min_ttl: uint,
-    max_ttl: uint,
-    cache_control: ?String
-) uint {
-    if !respect_cc || !isset(cache_control) : return default_ttl
-    let parsed = parse_cache_control_max_age(cache_control)
-    if !isset(parsed) : return default_ttl
-    let ttl = parsed
-    if ttl < min_ttl : ttl = min_ttl
-    if max_ttl > 0 && ttl > max_ttl : ttl = max_ttl
-    return ttl
+struct CacheControlDirectives {
+    max_age: ?uint (null)
+    stale_while_revalidate: ?uint (null)
+    stale_if_error: ?uint (null)
 }
 
-// Parses RFC 9111 Cache-Control directives (`no-store`, `no-cache`, `s-maxage=N`, `max-age=N`).
-// Returns null when no recognized freshness directive is present.
-fn parse_cache_control_max_age(header: String) ?uint {
+// Parses RFC 9111 / RFC 5861 Cache-Control directives (`no-store`, `no-cache`, `s-maxage=N`,
+// `max-age=N`, `stale-while-revalidate=N`, `stale-if-error=N`).
+fn parse_cache_control(header: String) CacheControlDirectives {
     let parts = header.split(",")
     let max_age: ?uint = null
     let s_maxage: ?uint = null
+    let swr: ?uint = null
+    let sie: ?uint = null
+    let no_cache = false
     each parts as raw_part {
         let part = raw_part.trim()
         if part.length == 0 : continue
         if part.equals_ignore_ascii_case("no-store") || part.equals_ignore_ascii_case("no-cache") {
-            return 0
+            no_cache = true
+            continue
         }
         let eq = part.index_of("=") ! continue
         let name = part.range(0, eq).trim()
@@ -599,7 +777,13 @@ fn parse_cache_control_max_age(header: String) ?uint {
         let secs = val.to_uint() ! continue
         if name.equals_ignore_ascii_case("s-maxage") : s_maxage = secs
         else if name.equals_ignore_ascii_case("max-age") : max_age = secs
+        else if name.equals_ignore_ascii_case("stale-while-revalidate") : swr = secs
+        else if name.equals_ignore_ascii_case("stale-if-error") : sie = secs
     }
-    if isset(s_maxage) : return s_maxage
-    return max_age
+    let resolved_max_age: ?uint = no_cache ? 0 : (isset(s_maxage) ? s_maxage : max_age)
+    return CacheControlDirectives {
+        max_age: resolved_max_age
+        stale_while_revalidate: no_cache ? 0 : swr
+        stale_if_error: sie
+    }
 }

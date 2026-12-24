@@ -43,8 +43,9 @@ use valk.time
 
 /// The decoded JOSE header of a JWT.
 ///
-/// Standard header parameters (`alg`, `typ`, `kid`, `cty`) are available directly, and `data`
-/// holds the complete header JSON object including any custom parameters.
+/// Standard header parameters (`alg`, `typ`, `kid`, `cty`, `jku`, `x5u`, `x5t`, `x5t_s256`,
+/// `crit`) are available directly, and `data` holds the complete header JSON object including
+/// any custom parameters.
 + class Header {
     /// `alg`: the algorithm named by the token header.
     + alg: String ("")
@@ -54,6 +55,16 @@ use valk.time
     + kid: String ("")
     /// `cty`: the content type, or `""` when absent.
     + cty: String ("")
+    /// `jku`: the JWK Set URL, or `""` when absent.
+    + jku: String ("")
+    /// `x5u`: the X.509 certificate chain URL, or `""` when absent.
+    + x5u: String ("")
+    /// `x5t`: the X.509 certificate SHA-1 thumbprint, or `""` when absent.
+    + x5t: String ("")
+    /// `x5t#S256`: the X.509 certificate SHA-256 thumbprint, or `""` when absent.
+    + x5t_s256: String ("")
+    /// `crit`: critical header parameter names declared by the token.
+    + crit: Array[String] (.{})
     /// Everything in the header JSON object.
     + data: json.Value (null)
 
@@ -64,6 +75,14 @@ use valk.time
     /// Returns a header parameter as text, or `""` when absent or not a string.
     + fn string(name: String) String {
         return this.data.get(name).string_value() ! ""
+    }
+    /// Returns a header parameter as an integer, or `0` when absent or not a number.
+    + fn int(name: String) int {
+        return this.data.get(name).int_value() ! 0
+    }
+    /// Returns a header parameter as a bool, or `false` when absent or not a bool.
+    + fn bool(name: String) bool {
+        return this.data.get(name).bool_value() ! false
     }
     /// Returns whether the header contains a parameter with this name.
     + fn has(name: String) bool {
@@ -147,9 +166,24 @@ use valk.time
     + fn int(name: String) int {
         return this.data.get(name).int_value() ! 0
     }
+    /// Returns a claim as a float, or 0.0.
+    + fn float(name: String) float {
+        return this.data.get(name).float_value() ! 0.0
+    }
     /// Returns a claim as a bool, or false.
     + fn bool(name: String) bool {
         return this.data.get(name).bool_value() ! false
+    }
+    /// Returns a string-array claim (such as `roles` or `scopes`), or an empty array when absent.
+    + fn strings(name: String) Array[String] {
+        let out = Array[String]{}
+        let val = this.data.get(name)
+        if !val.is_array : return out
+        each val.array as item {
+            let s = item.string_value() ! continue
+            out.append(s)
+        }
+        return out
     }
     /// Returns whether the token says anything about this claim.
     + fn has(name: String) bool {
@@ -158,9 +192,32 @@ use valk.time
 
     /// Returns whether the token is expired, allowing for `leeway_seconds` of clock difference.
     + fn is_expired(leeway_seconds: uint (0)) bool {
+        return this.is_expired_at(now_seconds(), leeway_seconds)
+    }
+
+    /// Returns whether the token is expired at Unix timestamp `at_seconds`.
+    + fn is_expired_at(at_seconds: uint, leeway_seconds: uint (0)) bool {
         let exp = time_claim(this.data, "exp") ! return true
         if !isset(exp) : return false
-        return now_seconds().to(float) >= exp + leeway_seconds.to(float)
+        return at_seconds.to(float) >= exp + leeway_seconds.to(float)
+    }
+
+    /// Returns whether the token's `nbf` lies in the future, allowing for `leeway_seconds`.
+    + fn is_not_yet_valid(leeway_seconds: uint (0)) bool {
+        return this.is_not_yet_valid_at(now_seconds(), leeway_seconds)
+    }
+
+    /// Returns whether the token's `nbf` lies after Unix timestamp `at_seconds`.
+    + fn is_not_yet_valid_at(at_seconds: uint, leeway_seconds: uint (0)) bool {
+        let nbf = time_claim(this.data, "nbf") ! return true
+        if !isset(nbf) : return false
+        return at_seconds.to(float) + leeway_seconds.to(float) < nbf
+    }
+
+    /// Returns whether the token is currently valid with respect to both `exp` and `nbf`.
+    + fn is_valid_now(leeway_seconds: uint (0)) bool {
+        let now = now_seconds()
+        return !this.is_expired_at(now, leeway_seconds) && !this.is_not_yet_valid_at(now, leeway_seconds)
     }
 
     /// Reads the claims into a class or struct of your own, as `json.Value.to_type` does.
@@ -197,15 +254,35 @@ use valk.time
     + issuers: ?Array[String] (null)
     /// The subject (`sub`) the token must carry, or `""` to accept any.
     + subject: String ("")
+    /// The JWT ID (`jti`) the token must carry, or `""` to accept any.
+    + id: String ("")
     /// Required JOSE header `typ` value (matched ASCII case-insensitively, e.g. `"at+jwt"` or
     /// `"dpop+jwt"`), or `""` to accept any.
     + required_type: String ("")
+    /// Required JOSE header `cty` value (matched ASCII case-insensitively), or `""` to accept any.
+    + required_cty: String ("")
+    /// Optional list of critical (`crit`) JOSE header extensions understood by the caller. When
+    /// `null` (default), any token carrying `crit` is refused per RFC 7515 section 4.1.11.
+    + allowed_crit: ?Array[String] (null)
     /// Whether a token without `exp` is refused.
     + require_expiry: bool (false)
     /// Whether a token without `iat` is refused.
     + require_issued_at: bool (false)
     /// Whether a token without `nbf` is refused.
     + require_not_before: bool (false)
+    /// Whether a token without a non-empty `sub` is refused.
+    + require_subject: bool (false)
+    /// Whether a token without a non-empty `iss` is refused.
+    + require_issuer: bool (false)
+    /// Whether a token without at least one `aud` is refused.
+    + require_audience: bool (false)
+    /// Whether a token without a non-empty `jti` is refused.
+    + require_id: bool (false)
+    /// Optional list of claim names that must be present and non-null in the payload.
+    + required_claims: ?Array[String] (null)
+    /// Optional custom claim validation callback invoked after signature, header, and standard
+    /// claim checks pass. Return `null` to accept, or an error message string to reject with `claim`.
+    + validator: ?fn(Claims)(?String) (null)
     /// Maximum allowed token age in seconds based on `iat`, or `0` to disable. When set, `iat`
     /// is required and tokens whose `iat` is older than `max_age_seconds` (beyond leeway) are
     /// refused with `expired`, while tokens whose `iat` lies in the future (beyond leeway) are
@@ -325,7 +402,9 @@ fn now_seconds() uint {
     return time.unix_ms() / 1000
 }
 
-fn algorithm_name(algorithm: Algorithm) String {
+/// Returns the JWA name of `algorithm` (such as `"HS256"`, `"RS256"`, `"PS256"`, `"ES256"`,
+/// or `"EdDSA"`).
++ fn algorithm_name(algorithm: Algorithm) String {
     if algorithm == Algorithm.hs384 : return "HS384"
     if algorithm == Algorithm.hs512 : return "HS512"
     if algorithm == Algorithm.rs256 : return "RS256"
@@ -339,6 +418,26 @@ fn algorithm_name(algorithm: Algorithm) String {
     if algorithm == Algorithm.es512 : return "ES512"
     if algorithm == Algorithm.eddsa : return "EdDSA"
     return "HS256"
+}
+
+/// Parses a JWA algorithm name (case-sensitive per RFC 7518) into an `Algorithm`.
+///
+/// Refuses `"none"` and any unknown or unsupported name with `algorithm`.
++ fn algorithm_from_name(name: local &[u8]) Algorithm !Error {
+    if name.equals("HS256") : return Algorithm.hs256
+    if name.equals("HS384") : return Algorithm.hs384
+    if name.equals("HS512") : return Algorithm.hs512
+    if name.equals("RS256") : return Algorithm.rs256
+    if name.equals("RS384") : return Algorithm.rs384
+    if name.equals("RS512") : return Algorithm.rs512
+    if name.equals("PS256") : return Algorithm.ps256
+    if name.equals("PS384") : return Algorithm.ps384
+    if name.equals("PS512") : return Algorithm.ps512
+    if name.equals("ES256") : return Algorithm.es256
+    if name.equals("ES384") : return Algorithm.es384
+    if name.equals("ES512") : return Algorithm.es512
+    if name.equals("EdDSA") : return Algorithm.eddsa
+    throw .algorithm("Unsupported or unknown algorithm '" + name.to_string() + "'")
 }
 
 // Pre-encoded base64url headers for standard `{"alg":"<ALG>","typ":"JWT"}` tokens.

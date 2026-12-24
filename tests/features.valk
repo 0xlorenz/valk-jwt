@@ -460,3 +460,256 @@ test "SecretSet and KeySet lifecycle methods and *_to[T] symmetry" {
     keys.clear()
     assert(keys.length == 0)
 }
+
+test "Algorithm names, JOSE headers (jku/x5u/x5t/x5t#S256/crit), and RFC 7515 crit validation" {
+    // algorithm_name <-> algorithm_from_name round-trip for all 13 algorithms
+    let all_algs = Array[jwt.Algorithm]{
+        jwt.Algorithm.hs256, jwt.Algorithm.hs384, jwt.Algorithm.hs512,
+        jwt.Algorithm.rs256, jwt.Algorithm.rs384, jwt.Algorithm.rs512,
+        jwt.Algorithm.ps256, jwt.Algorithm.ps384, jwt.Algorithm.ps512,
+        jwt.Algorithm.es256, jwt.Algorithm.es384, jwt.Algorithm.es512,
+        jwt.Algorithm.eddsa
+    }
+    each all_algs as alg {
+        let name = jwt.algorithm_name(alg)
+        assert((jwt.algorithm_from_name(name) !!) == alg)
+    }
+    let bad_names = Array[String]{ "none", "None", "hs256", "RS999", "" }
+    each bad_names as bad {
+        let rej = false
+        jwt.algorithm_from_name(bad) ! { rej = E is .algorithm }
+        assert(rej)
+    }
+
+    // Standard JOSE headers jku, x5u, x5t, x5t#S256, crit + Header.int / Header.bool
+    let extra = Map[json.Value]{
+        "jku" => json.new_string("https://idp.example/.well-known/jwks.json"),
+        "x5u" => json.new_string("https://idp.example/cert.pem"),
+        "x5t" => json.new_string("sha1-thumb"),
+        "x5t#S256" => json.new_string("sha256-thumb"),
+        "x-ver" => json.new_int(2),
+        "x-flag" => json.new_bool(true),
+        "crit" => json.new_array(Array[json.Value]{ json.new_string("x-ver") })
+    }
+    let tok = jwt.encode_with(
+        json.from(Map[String]{ "sub" => "crit-user" }),
+        TEST_SECRET,
+        .{ algorithm: jwt.Algorithm.hs256, cty: "application/json", headers: extra }
+    ) !!
+
+    let hdr = jwt.decode_header(tok) !!
+    assert(hdr.jku == "https://idp.example/.well-known/jwks.json")
+    assert(hdr.x5u == "https://idp.example/cert.pem")
+    assert(hdr.x5t == "sha1-thumb")
+    assert(hdr.x5t_s256 == "sha256-thumb")
+    assert(hdr.int("x-ver") == 2 && hdr.bool("x-flag"))
+    assert(hdr.crit.length == 1 && hdr.crit[0] == "x-ver")
+
+    // Default rejects `crit`
+    let crit_def_err = false
+    jwt.decode(tok, TEST_SECRET) ! { crit_def_err = E is .syntax }
+    assert(crit_def_err)
+
+    // With allowed_crit including "x-ver", verification succeeds and required_cty works
+    let ok = jwt.decode(tok, TEST_SECRET, .{
+        allowed_crit: Array[String]{ "x-ver" }
+        required_cty: "APPLICATION/JSON"
+    }) !!
+    assert(ok.subject == "crit-user" && ok.header.x5t_s256 == "sha256-thumb")
+
+    let bad_cty = false
+    jwt.decode(tok, TEST_SECRET, .{
+        allowed_crit: Array[String]{ "x-ver" }
+        required_cty: "JWT"
+    }) ! { bad_cty = E is .claim }
+    assert(bad_cty)
+
+    // RFC 7515 §4.1.11 edge cases for `crit` and non-string JOSE headers
+    let sign_raw = fn(header_json: String) String {
+        let inp = jwt.base64url_encode(header_json) + "." + jwt.base64url_encode("{\"sub\":\"x\"}")
+        return inp + "." + jwt.base64url_encode(crypto.Hmac.sign(inp, crypto.HashAlgorithm.sha256, TEST_SECRET))
+    }
+    let allow_all = jwt.Options { allowed_crit: Array[String]{ "x-ext", "alg", "kid", "typ", "crit" } }
+    let bad_headers = Array[String]{
+        "{\"alg\":\"HS256\",\"crit\":[]}",
+        "{\"alg\":\"HS256\",\"crit\":\"x-ext\",\"x-ext\":1}",
+        "{\"alg\":\"HS256\",\"crit\":[\"\"]}",
+        "{\"alg\":\"HS256\",\"crit\":[\"x-ext\",\"x-ext\"],\"x-ext\":1}",
+        "{\"alg\":\"HS256\",\"crit\":[\"x-ext\"]}",
+        "{\"alg\":\"HS256\",\"crit\":[\"x-other\"],\"x-other\":1}",
+        "{\"alg\":\"HS256\",\"crit\":[\"alg\"]}",
+        "{\"alg\":\"HS256\",\"crit\":[\"kid\"],\"kid\":\"k1\"}",
+        "{\"alg\":\"HS256\",\"crit\":[\"typ\"],\"typ\":\"JWT\"}",
+        "{\"alg\":\"HS256\",\"kid\":123}",
+        "{\"alg\":\"HS256\",\"typ\":true}",
+        "{\"alg\":\"HS256\",\"jku\":42}",
+        "{\"alg\":\"HS256\",\"x5t\":[]}"
+    }
+    each bad_headers as bh {
+        let syn = false
+        jwt.decode(sign_raw(bh), TEST_SECRET, allow_all) ! { syn = E is .syntax }
+        assert(syn)
+    }
+}
+
+test "Expanded claim checks: id, require_*, required_claims, custom validator, Claims helpers, decode_unverified_to" {
+    let fixed_now: uint = 1_700_000_000
+    let payload: json.Value = json.new_object()
+    payload = payload.set("score", json.new_float(98.5))
+    payload = payload.set("scopes", json.new_array(Array[json.Value]{ json.new_string("read"), json.new_string("write") }))
+    payload = payload.set("tenant", json.new_string("acme"))
+    payload = payload.set("nullable", json.new_null())
+
+    let tok = jwt.encode_with(payload, TEST_SECRET, .{
+        issuer: "https://auth.example"
+        subject: "user-7"
+        audience: "api"
+        id: "jti-999"
+        expires_in_seconds: 600
+        not_before_in_seconds: 60
+        now_seconds: fixed_now
+    }) !!
+
+    // Claims helper methods
+    let c = jwt.decode(tok, TEST_SECRET, .{
+        id: "jti-999"
+        require_subject: true
+        require_issuer: true
+        require_audience: true
+        require_id: true
+        required_claims: Array[String]{ "tenant", "scopes" }
+        now_seconds: fixed_now + 100
+        validator: fn(cl: jwt.Claims) ?String {
+            if cl.string("tenant") != "acme" : return "wrong tenant"
+            return null
+        }
+    }) !!
+    assert(c.float("score") == 98.5)
+    let scopes = c.strings("scopes")
+    assert(scopes.length == 2 && scopes[0] == "read" && scopes[1] == "write")
+    assert(c.strings("missing").length == 0)
+    assert(!c.is_expired_at(fixed_now + 100))
+    assert(c.is_expired_at(fixed_now + 600))
+    assert(c.is_not_yet_valid_at(fixed_now + 10))
+    assert(!c.is_not_yet_valid_at(fixed_now + 60))
+    assert(!c.is_not_yet_valid_at(fixed_now + 55, 10))
+
+    // Rejections for id, required_claims (missing and null), custom validator on both decode & decode_to[T]
+    let bad_id = false
+    jwt.decode(tok, TEST_SECRET, .{ id: "wrong-jti", now_seconds: fixed_now + 100 }) ! { bad_id = E is .claim }
+    assert(bad_id)
+
+    let missing_req = false
+    jwt.decode(tok, TEST_SECRET, .{ required_claims: Array[String]{ "missing_claim" }, now_seconds: fixed_now + 100 }) ! { missing_req = E is .claim }
+    assert(missing_req)
+
+    let null_req = false
+    jwt.decode_to[Map[json.Value]](tok, TEST_SECRET, .{ required_claims: Array[String]{ "nullable" }, now_seconds: fixed_now + 100 }) ! { null_req = E is .claim }
+    assert(null_req)
+
+    let val_msg = ""
+    jwt.decode(tok, TEST_SECRET, .{
+        now_seconds: fixed_now + 100
+        validator: fn(cl: jwt.Claims) ?String {
+            if cl.string("tenant") == "acme" : return "acme blocked"
+            return null
+        }
+    }) ! { val_msg = (E is .claim) ? E.message : "" }
+    assert(val_msg == "acme blocked")
+
+    let val_to_msg = ""
+    jwt.decode_to[Map[json.Value]](tok, TEST_SECRET, .{
+        now_seconds: fixed_now + 100
+        validator: fn(cl: jwt.Claims) ?String {
+            if cl.string("tenant") == "acme" : return "blocked in decode_to"
+            return null
+        }
+    }) ! { val_to_msg = (E is .claim) ? E.message : "" }
+    assert(val_to_msg == "blocked in decode_to")
+
+    // require_subject / require_issuer / require_audience / require_id on empty payload
+    let bare = jwt.encode(json.new_object(), TEST_SECRET)
+    let r_sub = false
+    jwt.decode_to[Map[json.Value]](bare, TEST_SECRET, .{ require_subject: true }) ! { r_sub = E is .claim }
+    assert(r_sub)
+    let r_iss = false
+    jwt.decode_to[Map[json.Value]](bare, TEST_SECRET, .{ require_issuer: true }) ! { r_iss = E is .claim }
+    assert(r_iss)
+    let r_aud = false
+    jwt.decode_to[Map[json.Value]](bare, TEST_SECRET, .{ require_audience: true }) ! { r_aud = E is .claim }
+    assert(r_aud)
+    let r_id = false
+    jwt.decode_to[Map[json.Value]](bare, TEST_SECRET, .{ require_id: true }) ! { r_id = E is .claim }
+    assert(r_id)
+
+    // decode_unverified_to[T]
+    let typed_tok = jwt.encode_of(TypedPayload { sub: "peek-1", role: "guest", level: 2, active: true }, TEST_SECRET)
+    let peeked = jwt.decode_unverified_to[TypedPayload](typed_tok) !!
+    assert(peeked.sub == "peek-1" && peeked.role == "guest" && peeked.level == 2 && peeked.active)
+}
+
+test "Reusable KeySigner, KeyVerifier, encode_of_in, and HmacSigner typed _in/_into" {
+    let obj = TypedPayload { sub: "fast-user", role: "eng", level: 5, active: true }
+
+    // encode_of_in & HmacSigner.encode_of_in / encode_of_into
+    let buf: [u8 x 512] = @undefined
+    let n1 = jwt.encode_of_in(obj, TEST_SECRET, &buf) !!
+    assert((jwt.decode_bytes_to[TypedPayload](&buf[0 .. n1], TEST_SECRET) !!).sub == "fast-user")
+
+    let hs = jwt.HmacSigner.new(TEST_SECRET, jwt.Algorithm.hs256, "hk-1") !!
+    let hv = jwt.HmacVerifier.new(TEST_SECRET, .{ algorithm: jwt.Algorithm.hs256 }) !!
+    let n2 = hs.encode_of_in(obj, &buf) !!
+    assert((hv.decode_to[TypedPayload](&buf[0 .. n2]) !!).level == 5)
+    let n3 = hs.encode_of_in(obj, &buf, 300) !!
+    assert((hv.decode(&buf[0 .. n3]) !!).expires_at > 0)
+
+    let out_bb = ByteBuffer.new()
+    let wn = hs.encode_of_into(obj, out_bb) !!
+    assert(wn == out_bb.length && (hv.decode_to[TypedPayload](out_bb) !!).role == "eng")
+
+    // KeySigner & KeyVerifier across RSA, ECDSA, and EdDSA
+    let rsa = crypto.PrivateKey.from_pem(PY_RSA_PRIVATE) !!
+    let ec = crypto.PrivateKey.generate_ec(crypto.Curve.p256) !!
+    let ed = crypto.PrivateKey.generate_ed25519() !!
+    let privs = Array[crypto.PrivateKey]{ rsa, ec, ed }
+    let algs = Array[jwt.Algorithm]{ jwt.Algorithm.ps256, jwt.Algorithm.es256, jwt.Algorithm.eddsa }
+    let i: uint = 0
+    while i < privs.length {
+        let signer = jwt.KeySigner.new(privs[i], algs[i], "k-fast", "at+jwt") !!
+        let verifier = jwt.KeyVerifier.new(privs[i].public_key() !!, .{ algorithm: algs[i], required_type: "at+jwt" }) !!
+
+        let t1 = signer.sign_of(obj) !!
+        let t2 = signer.sign(json.from(obj), 300) !!
+        let t3 = signer.sign_with(json.from(obj), .{ algorithm: algs[i], typ: "at+jwt", issuer: "fast-iss" }) !!
+
+        let d1 = verifier.verify_to[TypedPayload](t1) !!
+        assert(d1.sub == "fast-user" && d1.level == 5)
+        let d2 = verifier.verify(t2) !!
+        assert(d2.header.kid == "k-fast" && d2.header.typ == "at+jwt" && d2.expires_at > 0)
+        let d3 = verifier.verify_with(t3, .{ algorithm: algs[i], issuer: "fast-iss" }) !!
+        assert(d3.issuer == "fast-iss" && d3.header.kid == "k-fast")
+
+        let stream = ByteBuffer.new()
+        let sw = signer.sign_of_into(obj, stream) !!
+        assert(sw == stream.length)
+        assert((verifier.verify_to[TypedPayload](stream) !!).sub == "fast-user")
+        stream.clear()
+        let sw2 = signer.sign_into(json.from(obj), stream, 60) !!
+        assert(sw2 == stream.length && (verifier.verify(stream) !!).expires_at > 0)
+        i++
+    }
+
+    // KeySigner & KeyVerifier error paths
+    let hmac_signer_err = false
+    jwt.KeySigner.new(ed, jwt.Algorithm.hs256) ! { hmac_signer_err = E is .algorithm }
+    assert(hmac_signer_err)
+    let mismatch_signer_err = false
+    jwt.KeySigner.new(ed, jwt.Algorithm.rs256) ! { mismatch_signer_err = E is .key }
+    assert(mismatch_signer_err)
+    let hmac_verifier_err = false
+    jwt.KeyVerifier.new(ed.public_key() !!, .{ algorithm: jwt.Algorithm.hs256 }) ! { hmac_verifier_err = E is .algorithm }
+    assert(hmac_verifier_err)
+    let mismatch_verifier_err = false
+    jwt.KeyVerifier.new(ed.public_key() !!, .{ algorithm: jwt.Algorithm.es256 }) ! { mismatch_verifier_err = E is .key }
+    assert(mismatch_verifier_err)
+}
