@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-jwt
 
 ## Quick start
 
-```rust
+```v
 use jwt
 use valk.core
 
@@ -60,7 +60,7 @@ For asymmetric keys (`RS256`–`RS512`, `PS256`–`PS512`, `ES256`–`ES512`, `E
 | Byte-slice verification | `decode`, `verify`, `decode_header` | `TokenView.parse(bytes)`, `decode_bytes*`, `verify_bytes*`, `decode_header_bytes`, `decode_unverified_bytes` |
 | Buffer-writing & Base64url | `encode`, `sign`, `jwk_thumbprint` | `encode_in`, `encode_of_in`, `encode_into`, `encode_of_into`, `sign_into`, `sign_of_into`, `jwk_thumbprint_in`, `base64url_*_in` / `_into` |
 
-```rust
+```v
 let signer = jwt.HmacSigner.new(secret, jwt.Algorithm.hs256, "2026-09") ! panic(E.message)
 let verifier = jwt.HmacVerifier.new(secret, .{ algorithm: jwt.Algorithm.hs256 }) ! panic(E.message)
 
@@ -90,7 +90,7 @@ let session = verifier.decode_to[Session](token) ! panic(E.message)
 
 **`Claims` & inspection**: `subject`, `issuer`, `audience`, `audiences`, `id`, `expires_at`, `not_before`, `issued_at`, `header`, typed getters (`string`, `int`, `float`, `bool`, `strings`, `get`, `has`), `is_valid_now()`, `data`, `to_type[T]()`. Use `decode_header` / `decode_unverified` only for untrusted routing before verifying.
 
-```rust
+```v
 // Asymmetric signing (valk.crypto) & JWKS verification
 let priv = crypto.PrivateKey.from_pem(private_pem) ! panic("invalid key")
 let token = jwt.sign(json.from(Map[String]{ "sub" => "user-1" }), priv, jwt.Algorithm.es256, 3600, "key-1") ! panic(E.message)
