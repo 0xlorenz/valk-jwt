@@ -2,7 +2,7 @@
 
 Secure, pure-Valk JSON Web Tokens — strict algorithm enforcement, HMAC/RSA/ECDSA/EdDSA, JWKS caching, and low-allocation signers with zero OS dependencies.
 
-**[Examples](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
